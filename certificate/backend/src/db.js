@@ -19,6 +19,7 @@ const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: sslOptions(),
   max: 1,
+  connectionTimeoutMillis: 3000, // give up quickly if Supabase is down (verify then uses the replica)
 });
 
 const one = async (sql, params) => (await pool.query(sql, params)).rows[0] || null;
@@ -35,6 +36,9 @@ const SELECT = `SELECT c.*, r.workshop_id, r.attendee_id
 export const findById = (id) => one(`${SELECT} WHERE c.certificate_id = $1`, [id]);
 
 export const findByCode = (code) => one(`${SELECT} WHERE c.verification_code = $1`, [code]);
+
+// Every certificate, for the DynamoDB replica (certificate-backup Lambda)
+export const listAllCertificates = async () => (await pool.query(SELECT)).rows;
 
 export const findByAttendee = (attendeeId, workshopId) =>
   one(`${SELECT} WHERE r.attendee_id = $1 AND r.workshop_id = $2`, [attendeeId, workshopId]);

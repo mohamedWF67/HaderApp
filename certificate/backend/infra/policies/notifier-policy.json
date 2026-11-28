@@ -5,7 +5,7 @@
       "Sid": "OnlyItsOwnLogs",
       "Effect": "Allow",
       "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
-      "Resource": "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/certificate-service:*"
+      "Resource": "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/certificate-notifier:*"
     }
   ]
 }

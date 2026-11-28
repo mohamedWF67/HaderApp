@@ -1,4 +1,6 @@
 import { verifyUrl } from './pdf.js';
+import { enqueueEmail } from './queue.js';
+import { sendBrevo } from './brevo.js';
 
 // Calls to the other two services (through their APIs, never their tables) and to Brevo.
 
@@ -36,45 +38,28 @@ export async function getWorkshop(workshopId, token) {
   return items.find((w) => String(w.workshopId ?? w.id) === String(workshopId)) || null;
 }
 
-// ---------- Brevo email (external API) ----------
-// A failed email never blocks the action it reports on. The API key is never logged.
+// ---------- emails ----------
+// A failed email never blocks the action it reports on.
+// On AWS/Floci (EMAIL_QUEUE_URL set) the email is put on the SQS queue and the certificate-mailer
+// Lambda sends it with retries and a dead-letter queue; this service never holds the Brevo key.
+// Local runs (npm start, no queue) send directly through Brevo with the key from .env.
 const frontendUrl = () => (process.env.FRONTEND_ORIGIN || '').split(',')[0].trim();
 
-async function sendBrevo(kind, certificateId, toEmail, toName, subject, textContent) {
-  if (!process.env.BREVO_API_KEY || !toEmail) {
-    console.log(JSON.stringify({ event: 'email_skipped', kind, certificateId, reason: !toEmail ? 'no email address' : 'BREVO_API_KEY not set' }));
+// Returns true when the email was queued (or, locally, sent).
+async function deliver(kind, certificateId, toEmail, toName, subject, text) {
+  const disabled = process.env.EMAIL_DISABLED === 'true'; // set by k6\set-load-limits.ps1 -NoEmail
+  if (disabled || !toEmail) {
+    console.log(JSON.stringify({ event: 'email_skipped', kind, certificateId, reason: disabled ? 'EMAIL_DISABLED' : 'no email address' }));
     return false;
   }
-  try {
-    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sender: { email: process.env.BREVO_SENDER_EMAIL, name: 'Workshop Certificates' },
-        to: [{ email: toEmail, name: toName }],
-        subject,
-        textContent,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.ok) {
-      console.log(JSON.stringify({ event: 'email_sent', kind, certificateId }));
-      return true;
-    }
-    // Brevo explains failures in its JSON body (code + message).
-    const body = await res.json().catch(() => ({}));
-    console.log(JSON.stringify({ event: 'email_failed', kind, certificateId, status: res.status, code: body.code, message: body.message }));
-    return false;
-  } catch (err) {
-    console.log(JSON.stringify({ event: 'email_failed', kind, certificateId, reason: err.name === 'TimeoutError' ? 'timeout' : err.message }));
-    return false;
-  }
+  const email = { kind, certificateId, to: { email: toEmail, name: toName }, subject, text };
+  return process.env.EMAIL_QUEUE_URL ? enqueueEmail(email) : sendBrevo(email);
 }
 
 // Certificate issued -> tell the attendee, with the public verification link.
 export function sendEmail(toEmail, toName, cert) {
   const url = verifyUrl(cert.verification_code); // same link as on the PDF and its QR code
-  return sendBrevo('issued', cert.certificate_id, toEmail, toName,
+  return deliver('issued', cert.certificate_id, toEmail, toName,
     'Your workshop certificate is ready',
     `Hello ${toName},\n\nYour certificate for "${cert.workshop_title}" is ready. ` +
     `Log in to download it.\n\nAnyone can verify it here: ${url}`);
@@ -83,7 +68,7 @@ export function sendEmail(toEmail, toName, cert) {
 // Certificate revoked by the workshop's organizer -> tell the attendee why.
 export function sendRevokedEmail(toEmail, cert, reason) {
   const name = cert.attendee_name;
-  return sendBrevo('revoked', cert.certificate_id, toEmail, name,
+  return deliver('revoked', cert.certificate_id, toEmail, name,
     'Your workshop certificate was revoked',
     `Hello ${name},\n\nYour certificate for "${cert.workshop_title}" has been revoked by the workshop's organizer ` +
     `and is no longer valid. The public verification page now shows it as revoked.\n\n` +

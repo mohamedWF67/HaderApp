@@ -16,6 +16,8 @@ import { getUser, AuthError } from './auth.js';
 import * as db from './db.js';
 import { getAttendance, getWorkshop, sendEmail, sendRevokedEmail, UpstreamError } from './services.js';
 import { makePdf } from './pdf.js';
+import { publishEvent } from './events.js';
+import { getReplica } from './replica.js';
 
 const ALLOWED_ORIGINS = (process.env.FRONTEND_ORIGIN || '').split(',').map((o) => o.trim()).filter(Boolean);
 
@@ -124,7 +126,37 @@ const router = express.Router();
 // Public: anyone can check a certificate code (only what is printed on it is returned)
 router.get('/verify/:code', async (req, res) => {
   const { code } = req.params;
-  const cert = /^[A-Za-z0-9_-]{20}$/.test(code) ? await db.findByCode(code) : null;
+  if (!/^[A-Za-z0-9_-]{20}$/.test(code)) {
+    console.log(JSON.stringify({ event: 'certificate_verify_failed' }));
+    throw new ApiError(404, 'No certificate matches this code');
+  }
+  let cert;
+  try {
+    cert = await db.findByCode(code);
+  } catch (err) {
+    // Supabase unreachable: answer from the DynamoDB replica instead (see replica.js)
+    if (!process.env.REPLICA_TABLE) throw err;
+    console.log(JSON.stringify({ event: 'verify_db_unavailable', reason: err.message.slice(0, 120) }));
+    let copy = null;
+    try {
+      copy = await getReplica(code);
+    } catch (replicaErr) {
+      console.log(JSON.stringify({ event: 'verify_replica_failed', reason: replicaErr.message.slice(0, 120) }));
+    }
+    // Not in the replica either: it may be newer than the last sync, so do NOT say "not found"
+    if (!copy) throw new ApiError(503, 'Verification is temporarily unavailable. Please try again in a few minutes.');
+    console.log(JSON.stringify({ event: 'certificate_verify_from_replica', certificateId: copy.certificateId }));
+    return res.json({
+      valid: !copy.revokedAt,
+      revoked: Boolean(copy.revokedAt),
+      revokedAt: copy.revokedAt,
+      attendeeName: copy.attendeeName,
+      workshopTitle: copy.workshopTitle,
+      issuedAt: copy.issuedAt,
+      source: 'replica', // tells the verifier this came from the backup copy
+      replicaSyncedAt: copy.syncedAt,
+    });
+  }
   if (!cert) {
     console.log(JSON.stringify({ event: 'certificate_verify_failed' }));
     throw new ApiError(404, 'No certificate matches this code');
@@ -177,6 +209,7 @@ router.post('/', attendee, async (req, res) => {
   if (!cert) throw new ApiError(409, 'You already have a certificate for this workshop'); // two clicks at once
 
   console.log(JSON.stringify({ event: 'certificate_issued', certificateId: cert.certificate_id, userId: user.userId }));
+  await publishEvent('CertificateIssued', { certificateId: cert.certificate_id, workshopId: Number(workshopId) });
   const emailSent = await sendEmail(user.email, user.name, cert);
   res.status(201).json({ ...cert, emailSent });
 });
@@ -218,6 +251,7 @@ router.patch('/:id/revoke', organizer, async (req, res) => {
   const updated = await db.revoke(id, req.user.userId, reason);
   if (!updated) throw new ApiError(409, 'This certificate is already revoked'); // two clicks at once
   console.log(JSON.stringify({ event: 'certificate_revoked', certificateId: id, workshopId: cert.workshop_id, userId: req.user.userId }));
+  await publishEvent('CertificateRevoked', { certificateId: id, workshopId: Number(cert.workshop_id) });
 
   // Tell the attendee (Brevo). A failed lookup or email never undoes the revoke.
   let emailSent = false;

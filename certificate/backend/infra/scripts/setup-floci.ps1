@@ -47,7 +47,8 @@ param(
   [string]$Schedule     = "certificate-backup-every-15-min",
   [string]$ReplicaTable = "certificates-replica",
   [string]$ApiName      = "workshop-api",
-  [string]$Stage        = "prod"
+  [string]$Stage        = "prod",
+  [switch]$Force                     # rebuild and re-upload the code even if nothing changed
 )
 
 $ErrorActionPreference = "Continue"
@@ -269,24 +270,31 @@ if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) {
   & npm install --omit=dev --no-audit --no-fund | Out-Null
   if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) { Fail "npm install failed" }
 }
-# Build the zip from a clean copy, leaving out parts of packages Lambda never loads
-# (pdf-lib ships browser bundles + sources; Node only uses its cjs folder) -> much smaller upload.
-$Build = Join-Path $env:TEMP "certificate-build"
-Remove-Item $Build -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $Build | Out-Null
-New-Item -ItemType Directory (Join-Path $Build "src") | Out-Null
-Copy-Item ($SrcFiles | ForEach-Object { "src\$_" }) (Join-Path $Build "src")   # server.js (local only) is left out
-Copy-Item package.json $Build
-Copy-Item certs, node_modules $Build -Recurse
-foreach ($d in "pdf-lib\dist", "pdf-lib\es", "pdf-lib\src", "pdf-lib\ts3.4", "@pdf-lib\standard-fonts\dist", "@pdf-lib\upng\dist") {
-  Remove-Item (Join-Path $Build "node_modules\$d") -Recurse -Force -ErrorAction SilentlyContinue
-}
+# The code is rebuilt and uploaded ONLY when it changed: a fingerprint of src\, package files and
+# the CA certificate is compared with the one saved after the last successful deploy (-Force to override).
 $Zip = "infra\build\function.zip"
-Remove-Item $Zip -ErrorAction SilentlyContinue
-& tar -a -c -f $Zip -C $Build src package.json certs node_modules
-Remove-Item $Build -Recurse -Force -ErrorAction SilentlyContinue
-if (-not (Test-Path $Zip)) { Fail "could not create $Zip" }
-Ok ("$Zip built ({0:N1} MB)" -f ((Get-Item $Zip).Length / 1MB))
+$HashFile = "infra\build\code.sha256"
+$inputs = @($SrcFiles | ForEach-Object { "src\$_" }) + @("package.json", "package-lock.json", "certs\prod-ca-2021.crt") | Where-Object { Test-Path $_ }
+$list = ($inputs | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash) $_" }) -join "`n"
+$Fingerprint = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash([Text.Encoding]::UTF8.GetBytes($list))).Replace("-", "")
+$CodeChanged = $Force -or -not (Test-Path $Zip) -or -not (Test-Path $HashFile) -or ((Get-Content $HashFile -Raw).Trim() -ne $Fingerprint)
+
+if ($CodeChanged) {
+  # Zip straight from the project (no temporary copy of node_modules), leaving out what Node never
+  # loads: ES-module and TypeScript builds of the AWS SDK, pdf-lib's browser bundles, docs and maps.
+  # That keeps ~1,700 of ~7,200 files, so every Lambda container starts much faster.
+  $exclude = "node_modules/pdf-lib/dist", "node_modules/pdf-lib/es", "node_modules/pdf-lib/src", "node_modules/pdf-lib/ts3.4",
+             "node_modules/@pdf-lib/standard-fonts/dist", "node_modules/@pdf-lib/upng/dist",
+             "*/dist-es", "*/dist-types", "*.d.ts", "*.map", "*.md", "src/server.js"
+  Remove-Item $Zip -ErrorAction SilentlyContinue
+  & tar -a -c -f $Zip ($exclude | ForEach-Object { "--exclude=$_" }) src package.json certs node_modules
+  if (-not (Test-Path $Zip)) { Fail "could not create $Zip" }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $z = [IO.Compression.ZipFile]::OpenRead((Join-Path $Root $Zip)); $count = $z.Entries.Count; $z.Dispose()
+  Ok ("$Zip built ({0:N1} MB, $count files)" -f ((Get-Item $Zip).Length / 1MB))
+} else {
+  Ok "code unchanged since the last deploy: reusing $Zip, no uploads (use -Force to rebuild)"
+}
 
 # Floci restarts the function's container on every code change, which can take longer than the
 # AWS CLI's default 60 s read timeout. Wait longer, then confirm the update really finished.
@@ -300,24 +308,42 @@ function Wait-Function([string]$fn = $FunctionName) {
   return $false
 }
 
-Floci lambda get-function --function-name $FunctionName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Floci lambda create-function --function-name $FunctionName --runtime nodejs20.x --handler $Handler `
-    --role $RoleArn --zip-file fileb://infra/build/function.zip --timeout 10 --memory-size 256 `
-    --environment file://infra/config/env.json --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "create-function failed" }
-  Ok "function created"
-} else {
-  Floci lambda update-function-code --function-name $FunctionName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Host "   upload slow to answer - checking whether it finished..." -ForegroundColor DarkYellow }
-  if (-not (Wait-Function)) { Fail "update-function-code did not finish" }
-  Ok "function code updated"
-  Floci lambda update-function-configuration --function-name $FunctionName --role $RoleArn --handler $Handler `
-    --environment file://infra/config/env.json --timeout 10 --memory-size 256 --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "update-function-configuration failed" }
-  if (-not (Wait-Function)) { Fail "settings update did not finish" }
-  Ok "function settings updated (handler $Handler, env.json, role, timeout)"
+# Create a function, or bring an existing one up to date - skipping what has not changed:
+# the code is uploaded only if it changed, the settings are updated only if they differ.
+# (Each upload or settings change makes Floci restart the function's container.)
+function Norm($o) { if (-not $o) { return "" }; ($o.PSObject.Properties | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "|" }
+function Deploy-Lambda([string]$fn, [string]$handler, [string]$roleArn, [int]$timeout, [int]$memory, [string]$envFile) {
+  $envArgs = @(); if ($envFile) { $envArgs = @("--environment", "file://$($envFile.Replace('\', '/'))") }
+  $json = Floci lambda get-function-configuration --function-name $fn --output json 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $json) {
+    Floci lambda create-function --function-name $fn --runtime nodejs20.x --handler $handler --role $roleArn `
+      --zip-file fileb://infra/build/function.zip --timeout $timeout --memory-size $memory @envArgs --cli-read-timeout 300 | Out-Null
+    if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $fn)) { Fail "create-function $fn failed" }
+    if (-not (Wait-Function $fn)) { Fail "$fn did not become active" }
+    Ok "$fn created (handler $handler)"
+    return
+  }
+  $cur = ($json | Out-String) | ConvertFrom-Json
+  $codeMsg = "code unchanged"
+  if ($CodeChanged) {
+    Floci lambda update-function-code --function-name $fn --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
+    if (-not (Wait-Function $fn)) { Fail "update-function-code $fn did not finish" }
+    $codeMsg = "code uploaded"
+  }
+  $want = if ($envFile) { (Get-Content $envFile -Raw | ConvertFrom-Json).Variables } else { $null }
+  $same = ($cur.Handler -eq $handler) -and ($cur.Role -eq $roleArn) -and ([int]$cur.Timeout -eq $timeout) -and
+          ([int]$cur.MemorySize -eq $memory) -and ((Norm $cur.Environment.Variables) -eq (Norm $want))
+  $cfgMsg = "settings unchanged"
+  if (-not $same) {
+    Floci lambda update-function-configuration --function-name $fn --handler $handler --role $roleArn `
+      --timeout $timeout --memory-size $memory @envArgs --cli-read-timeout 300 | Out-Null
+    if (-not (Wait-Function $fn)) { Fail "update-function-configuration $fn did not finish" }
+    $cfgMsg = "settings updated"
+  }
+  Ok "${fn}: $codeMsg, $cfgMsg"
 }
+
+Deploy-Lambda $FunctionName $Handler $RoleArn 10 256 "infra\config\env.json"
 
 # Cap how far the function can scale during a flood: limits cost and Supabase connections (threat 6)
 Floci lambda put-function-concurrency --function-name $FunctionName --reserved-concurrent-executions 20 | Out-Null
@@ -325,17 +351,7 @@ if ($LASTEXITCODE -eq 0) { Ok "reserved concurrency: 20 (flood cap)" } else { Wr
 
 # ---------------------------------------------------------------- 3b. notifier Lambda + SNS subscriptions
 Step "Lambda $NotifierName (SNS subscriber)"
-Floci lambda get-function --function-name $NotifierName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Floci lambda create-function --function-name $NotifierName --runtime nodejs20.x --handler src/notifier.handler `
-    --role $NotifierRoleArn --zip-file fileb://infra/build/function.zip --timeout 10 --memory-size 128 --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $NotifierName)) { Fail "create-function $NotifierName failed" }
-  Ok "function created (same package, handler src/notifier.handler, no environment variables)"
-} else {
-  Floci lambda update-function-code --function-name $NotifierName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
-  if (-not (Wait-Function $NotifierName)) { Fail "update-function-code $NotifierName did not finish" }
-  Ok "function code updated"
-}
+Deploy-Lambda $NotifierName "src/notifier.handler" $NotifierRoleArn 10 128 ""
 foreach ($t in @(@("events", $EventsArn), @("alerts", $AlertsArn))) {
   Floci lambda add-permission --function-name $NotifierName --statement-id "sns-$($t[0])" `
     --action lambda:InvokeFunction --principal sns.amazonaws.com --source-arn $t[1] 2>$null | Out-Null
@@ -355,21 +371,7 @@ $mailerEnv = @{ Variables = [ordered]@{
   FLOCI_ENDPOINT = "http://host.docker.internal:4566"
 } }
 [IO.File]::WriteAllText((Join-Path $Root "infra\build\mailer-env.json"), ($mailerEnv | ConvertTo-Json -Depth 5), $Utf8)
-Floci lambda get-function --function-name $MailerName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Floci lambda create-function --function-name $MailerName --runtime nodejs20.x --handler src/mailer.handler `
-    --role $MailerRoleArn --zip-file fileb://infra/build/function.zip --timeout 15 --memory-size 128 `
-    --environment file://infra/build/mailer-env.json --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $MailerName)) { Fail "create-function $MailerName failed" }
-  Ok "function created (handler src/mailer.handler)"
-} else {
-  Floci lambda update-function-code --function-name $MailerName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
-  if (-not (Wait-Function $MailerName)) { Fail "update-function-code $MailerName did not finish" }
-  Floci lambda update-function-configuration --function-name $MailerName --role $MailerRoleArn `
-    --environment file://infra/build/mailer-env.json --timeout 15 --cli-read-timeout 300 | Out-Null
-  if (-not (Wait-Function $MailerName)) { Fail "update-function-configuration $MailerName did not finish" }
-  Ok "function code + settings updated"
-}
+Deploy-Lambda $MailerName "src/mailer.handler" $MailerRoleArn 15 128 "infra\build\mailer-env.json"
 Remove-Item (Join-Path $Root "infra\build\mailer-env.json") -ErrorAction SilentlyContinue
 $esm = Floci lambda list-event-source-mappings --function-name $MailerName --event-source-arn $QueueArn --query "EventSourceMappings[0].UUID" --output text
 if (-not $esm -or $esm -eq "None") {
@@ -386,21 +388,9 @@ $backupEnv = @{ Variables = [ordered]@{
   FLOCI_ENDPOINT = "http://host.docker.internal:4566"
 } }
 [IO.File]::WriteAllText((Join-Path $Root "infra\build\backup-env.json"), ($backupEnv | ConvertTo-Json -Depth 5), $Utf8)
-Floci lambda get-function --function-name $BackupName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Floci lambda create-function --function-name $BackupName --runtime nodejs20.x --handler src/backup.handler `
-    --role $BackupRoleArn --zip-file fileb://infra/build/function.zip --timeout 60 --memory-size 256 `
-    --environment file://infra/build/backup-env.json --cli-read-timeout 300 | Out-Null
-  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $BackupName)) { Fail "create-function $BackupName failed" }
-  Ok "function created (handler src/backup.handler)"
-} else {
-  Floci lambda update-function-code --function-name $BackupName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
-  if (-not (Wait-Function $BackupName)) { Fail "update-function-code $BackupName did not finish" }
-  Floci lambda update-function-configuration --function-name $BackupName --role $BackupRoleArn `
-    --environment file://infra/build/backup-env.json --timeout 60 --cli-read-timeout 300 | Out-Null
-  if (-not (Wait-Function $BackupName)) { Fail "update-function-configuration $BackupName did not finish" }
-  Ok "function code + settings updated"
-}
+Deploy-Lambda $BackupName "src/backup.handler" $BackupRoleArn 60 256 "infra\build\backup-env.json"
+# All four functions now run this code: remember it, so the next run can skip unchanged uploads
+Set-Content -Encoding ascii $HashFile $Fingerprint
 Remove-Item (Join-Path $Root "infra\build\backup-env.json") -ErrorAction SilentlyContinue
 
 # Instant updates: issued / revoked events from SNS

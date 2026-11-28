@@ -3,7 +3,7 @@
     1. IAM roles + least-privilege policies (service + notifier)
     2. CloudWatch log groups (14-day retention)
     2b. SNS topics: certificate-events (issued/revoked) and certificate-alerts (alarms)
-    2c. Secrets Manager (from infra\secrets.json): certificate-service/config (DATABASE_URL) and
+    2c. Secrets Manager (from infra\config\secrets.json): certificate-service/config (DATABASE_URL) and
         certificate-mailer/config (BREVO_API_KEY) - each function can read only its own secret
     2d. SQS: certificate-emails (+ dead-letter queue certificate-emails-dlq after 3 failed attempts)
     2e. DynamoDB: certificates-replica (copy of the certificates; verify falls back to it)
@@ -15,19 +15,22 @@
     6. CloudWatch metric filters + alarms (alarms notify the certificate-alerts topic)
 
   Safe to run again: it reuses what already exists and only adds what's missing.
-  Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
-  Needs: Floci running, AWS CLI, npm, infra\env.json (settings) and infra\secrets.json (secrets) filled in,
-         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json, infra\mailer-policy.json,
-         infra\backup-policy.json, infra\scheduler-trust-policy.json, infra\scheduler-policy.json
-  First run after the switch to Secrets Manager: if infra\secrets.json does not exist yet, it is created
+  Run from certificate\backend:   .\infra\scripts\setup-floci.ps1     (or: npm run deploy)
+  Needs: Floci running, AWS CLI, npm, infra\config\env.json (settings) and infra\config\secrets.json (secrets) filled in,
+         infra\policies\trust-policy.json, infra\policies\policy.json, infra\policies\notifier-policy.json, infra\policies\mailer-policy.json,
+         infra\policies\backup-policy.json, infra\policies\scheduler-trust-policy.json, infra\policies\scheduler-policy.json
+  First run after the switch to Secrets Manager: if infra\config\secrets.json does not exist yet, it is created
   from the DATABASE_URL / BREVO_API_KEY still in env.json, and those two are then removed from env.json.
 
   Folder layout (paths below are relative to certificate\backend):
     src\     Lambda / Express code (handler: src/index.handler)
     certs\   Supabase root CA, packed into the zip next to src\
     sql\     database scripts (run once in Supabase)
-    infra\   this script, env.json (settings), secrets.json (secrets, git-ignored), IAM policies;
-             function.zip and api-url.txt are written here
+    infra\scripts\    this script and simulate-db-outage.ps1
+    infra\policies\   IAM trust and permission policies (one per role)
+    infra\config\     env.json (settings) and secrets.json (secrets), both git-ignored,
+                      next to env.example.json / secrets.example.json
+    infra\build\      generated: function.zip, api-url.txt, temporary files (git-ignored)
 #>
 param(
   [string]$Endpoint     = "http://localhost:4566",
@@ -48,8 +51,9 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
-$Root = Split-Path $PSScriptRoot -Parent   # certificate\backend
+$Root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent   # certificate\backend
 Push-Location $Root
+New-Item -ItemType Directory -Force infra\build | Out-Null   # generated files (git-ignored)
 $Handler = "src/index.handler"
 $env:AWS_ACCESS_KEY_ID = "test"; $env:AWS_SECRET_ACCESS_KEY = "test"; $env:AWS_DEFAULT_REGION = $Region
 $Account  = "000000000000"
@@ -82,8 +86,8 @@ Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
 $SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
 $SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js", "queue.js", "brevo.js", "mailer.js", "replica.js", "backup.js"
-foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "infra\mailer-policy.json",
-                 "infra\backup-policy.json", "infra\scheduler-trust-policy.json", "infra\scheduler-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
+foreach ($f in @("infra\config\env.json", "infra\policies\trust-policy.json", "infra\policies\policy.json", "infra\policies\notifier-policy.json", "infra\policies\mailer-policy.json",
+                 "infra\policies\backup-policy.json", "infra\policies\scheduler-trust-policy.json", "infra\policies\scheduler-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
 Ok "Floci is up, files found"
@@ -92,36 +96,36 @@ Ok "Floci is up, files found"
 Step "IAM role $RoleName"
 Floci iam get-role --role-name $RoleName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  Floci iam create-role --role-name $RoleName --assume-role-policy-document file://infra/trust-policy.json | Out-Null
+  Floci iam create-role --role-name $RoleName --assume-role-policy-document file://infra/policies/trust-policy.json | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "create-role failed" }
   Ok "role created"
 } else { Ok "role already exists" }
-Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policy.json | Out-Null
+Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policies/policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy failed" }
 Ok "least-privilege policy attached (own logs, publish to $EventsTopic, send to $EmailQueue, read its own secret, read $ReplicaTable)"
 
 Floci iam get-role --role-name $NotifierRole 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  Floci iam create-role --role-name $NotifierRole --assume-role-policy-document file://infra/trust-policy.json | Out-Null
+  Floci iam create-role --role-name $NotifierRole --assume-role-policy-document file://infra/policies/trust-policy.json | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "create-role $NotifierRole failed" }
   Ok "role $NotifierRole created"
 }
-Floci iam put-role-policy --role-name $NotifierRole --policy-name notifier-policy --policy-document file://infra/notifier-policy.json | Out-Null
+Floci iam put-role-policy --role-name $NotifierRole --policy-name notifier-policy --policy-document file://infra/policies/notifier-policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $NotifierRole failed" }
 Ok "${NotifierRole}: own log group only (no database, no secrets)"
 
 Floci iam get-role --role-name $MailerRole 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  Floci iam create-role --role-name $MailerRole --assume-role-policy-document file://infra/trust-policy.json | Out-Null
+  Floci iam create-role --role-name $MailerRole --assume-role-policy-document file://infra/policies/trust-policy.json | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "create-role $MailerRole failed" }
   Ok "role $MailerRole created"
 }
-Floci iam put-role-policy --role-name $MailerRole --policy-name mailer-policy --policy-document file://infra/mailer-policy.json | Out-Null
+Floci iam put-role-policy --role-name $MailerRole --policy-name mailer-policy --policy-document file://infra/policies/mailer-policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $MailerRole failed" }
 Ok "${MailerRole}: own logs, read $EmailQueue, read its own secret (no database)"
 
-foreach ($r in @(@($BackupRole, "infra/trust-policy.json", "backup-policy", "infra/backup-policy.json", "own logs, database secret, write $ReplicaTable"),
-                 @($SchedRole, "infra/scheduler-trust-policy.json", "scheduler-policy", "infra/scheduler-policy.json", "may only invoke $BackupName"))) {
+foreach ($r in @(@($BackupRole, "infra/policies/trust-policy.json", "backup-policy", "infra/policies/backup-policy.json", "own logs, database secret, write $ReplicaTable"),
+                 @($SchedRole, "infra/policies/scheduler-trust-policy.json", "scheduler-policy", "infra/policies/scheduler-policy.json", "may only invoke $BackupName"))) {
   Floci iam get-role --role-name $r[0] 2>$null | Out-Null
   if ($LASTEXITCODE -ne 0) {
     Floci iam create-role --role-name $r[0] --assume-role-policy-document "file://$($r[1])" | Out-Null
@@ -156,31 +160,31 @@ Step "Secrets Manager"
 $SecretName = "certificate-service/config"
 $SecretKeys = "DATABASE_URL", "BREVO_API_KEY"
 $Utf8 = New-Object Text.UTF8Encoding $false
-$cfg = Get-Content infra\env.json -Raw | ConvertFrom-Json
-if (-not (Test-Path infra\secrets.json)) {
-  # First run after the switch: move the secrets out of env.json into infra\secrets.json (git-ignored)
+$cfg = Get-Content infra\config\env.json -Raw | ConvertFrom-Json
+if (-not (Test-Path infra\config\secrets.json)) {
+  # First run after the switch: move the secrets out of env.json into infra\config\secrets.json (git-ignored)
   $sec = [ordered]@{}
   foreach ($k in $SecretKeys) { if ($cfg.Variables.$k) { $sec[$k] = $cfg.Variables.$k } }
-  if (-not $sec.Contains("DATABASE_URL")) { Fail "infra\secrets.json is missing (and env.json has no DATABASE_URL to move into it)" }
-  [IO.File]::WriteAllText((Join-Path $Root "infra\secrets.json"), ($sec | ConvertTo-Json), $Utf8)
-  Ok "infra\secrets.json created from the secrets in env.json"
+  if (-not $sec.Contains("DATABASE_URL")) { Fail "infra\config\secrets.json is missing (and env.json has no DATABASE_URL to move into it)" }
+  [IO.File]::WriteAllText((Join-Path $Root "infra\config\secrets.json"), ($sec | ConvertTo-Json), $Utf8)
+  Ok "infra\config\secrets.json created from the secrets in env.json"
 }
 # One secret per function, so each can read only what it needs (least privilege)
 $MailerSecret = "certificate-mailer/config"
-$all = Get-Content infra\secrets.json -Raw | ConvertFrom-Json
+$all = Get-Content infra\config\secrets.json -Raw | ConvertFrom-Json
 function Ensure-Secret([string]$name, [string[]]$keys, [string]$description) {
   $part = [ordered]@{}
   foreach ($k in $keys) { if ($all.$k) { $part[$k] = $all.$k } }
-  $tmp = "infra\secret.tmp.json"   # holds a secret: deleted straight after use
+  $tmp = "infra\build\secret.tmp.json"   # holds a secret: deleted straight after use
   [IO.File]::WriteAllText((Join-Path $Root $tmp), ($part | ConvertTo-Json), $Utf8)
   try {
     Floci secretsmanager describe-secret --secret-id $name 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
-      Floci secretsmanager create-secret --name $name --description $description --secret-string file://infra/secret.tmp.json | Out-Null
+      Floci secretsmanager create-secret --name $name --description $description --secret-string file://infra/build/secret.tmp.json | Out-Null
       if ($LASTEXITCODE -ne 0) { Fail "create-secret $name failed" }
       Ok "secret $name created ($($keys -join ', '))"
     } else {
-      Floci secretsmanager put-secret-value --secret-id $name --secret-string file://infra/secret.tmp.json | Out-Null
+      Floci secretsmanager put-secret-value --secret-id $name --secret-string file://infra/build/secret.tmp.json | Out-Null
       if ($LASTEXITCODE -ne 0) { Fail "put-secret-value $name failed" }
       Ok "secret $name updated ($($keys -join ', '))"
     }
@@ -194,21 +198,21 @@ Ensure-Secret $MailerSecret @("BREVO_API_KEY") "Certificate mailer: Brevo API ke
 # ---------------------------------------------------------------- 2d. SQS queues
 Step "SQS queues"
 function Ensure-Queue([string]$name, [hashtable]$attrs) {
-  $tmp = "infra\queue-attrs.tmp.json"
+  $tmp = "infra\build\queue-attrs.tmp.json"
   [IO.File]::WriteAllText((Join-Path $Root $tmp), ($attrs | ConvertTo-Json -Compress), $Utf8)
   $url = Floci sqs get-queue-url --queue-name $name --query QueueUrl --output text 2>$null
   if ($LASTEXITCODE -ne 0 -or -not $url) {
-    $url = Floci sqs create-queue --queue-name $name --attributes file://infra/queue-attrs.tmp.json --query QueueUrl --output text
+    $url = Floci sqs create-queue --queue-name $name --attributes file://infra/build/queue-attrs.tmp.json --query QueueUrl --output text
     if ($LASTEXITCODE -ne 0) {
       # Emulator may not know the encryption attribute: create without it rather than stop
       $attrs.Remove("SqsManagedSseEnabled")
       [IO.File]::WriteAllText((Join-Path $Root $tmp), ($attrs | ConvertTo-Json -Compress), $Utf8)
-      $url = Floci sqs create-queue --queue-name $name --attributes file://infra/queue-attrs.tmp.json --query QueueUrl --output text
+      $url = Floci sqs create-queue --queue-name $name --attributes file://infra/build/queue-attrs.tmp.json --query QueueUrl --output text
       if ($LASTEXITCODE -ne 0) { Fail "create-queue $name failed" }
       Write-Host "   $name created without SqsManagedSseEnabled (not supported by the emulator)" -ForegroundColor DarkYellow
     }
   } else {
-    Floci sqs set-queue-attributes --queue-url $url --attributes file://infra/queue-attrs.tmp.json 2>$null | Out-Null
+    Floci sqs set-queue-attributes --queue-url $url --attributes file://infra/build/queue-attrs.tmp.json 2>$null | Out-Null
   }
   Remove-Item (Join-Path $Root $tmp) -ErrorAction SilentlyContinue
   $arn = Floci sqs get-queue-attributes --queue-url $url --attribute-names QueueArn --query Attributes.QueueArn --output text
@@ -253,8 +257,8 @@ foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @
   }
 }
 if ($changed) {
-  [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), $Utf8)
-  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, EMAIL_QUEUE_URL, REPLICA_TABLE, FLOCI_ENDPOINT; no secrets)"
+  [IO.File]::WriteAllText((Join-Path $Root "infra\config\env.json"), ($cfg | ConvertTo-Json -Depth 5), $Utf8)
+  Ok "infra\config\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, EMAIL_QUEUE_URL, REPLICA_TABLE, FLOCI_ENDPOINT; no secrets)"
 }
 
 # ---------------------------------------------------------------- 3. Lambda
@@ -277,7 +281,7 @@ Copy-Item certs, node_modules $Build -Recurse
 foreach ($d in "pdf-lib\dist", "pdf-lib\es", "pdf-lib\src", "pdf-lib\ts3.4", "@pdf-lib\standard-fonts\dist", "@pdf-lib\upng\dist") {
   Remove-Item (Join-Path $Build "node_modules\$d") -Recurse -Force -ErrorAction SilentlyContinue
 }
-$Zip = "infra\function.zip"
+$Zip = "infra\build\function.zip"
 Remove-Item $Zip -ErrorAction SilentlyContinue
 & tar -a -c -f $Zip -C $Build src package.json certs node_modules
 Remove-Item $Build -Recurse -Force -ErrorAction SilentlyContinue
@@ -299,17 +303,17 @@ function Wait-Function([string]$fn = $FunctionName) {
 Floci lambda get-function --function-name $FunctionName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Floci lambda create-function --function-name $FunctionName --runtime nodejs20.x --handler $Handler `
-    --role $RoleArn --zip-file fileb://infra/function.zip --timeout 10 --memory-size 256 `
-    --environment file://infra/env.json --cli-read-timeout 300 | Out-Null
+    --role $RoleArn --zip-file fileb://infra/build/function.zip --timeout 10 --memory-size 256 `
+    --environment file://infra/config/env.json --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "create-function failed" }
   Ok "function created"
 } else {
-  Floci lambda update-function-code --function-name $FunctionName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-code --function-name $FunctionName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Host "   upload slow to answer - checking whether it finished..." -ForegroundColor DarkYellow }
   if (-not (Wait-Function)) { Fail "update-function-code did not finish" }
   Ok "function code updated"
   Floci lambda update-function-configuration --function-name $FunctionName --role $RoleArn --handler $Handler `
-    --environment file://infra/env.json --timeout 10 --memory-size 256 --cli-read-timeout 300 | Out-Null
+    --environment file://infra/config/env.json --timeout 10 --memory-size 256 --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "update-function-configuration failed" }
   if (-not (Wait-Function)) { Fail "settings update did not finish" }
   Ok "function settings updated (handler $Handler, env.json, role, timeout)"
@@ -324,11 +328,11 @@ Step "Lambda $NotifierName (SNS subscriber)"
 Floci lambda get-function --function-name $NotifierName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Floci lambda create-function --function-name $NotifierName --runtime nodejs20.x --handler src/notifier.handler `
-    --role $NotifierRoleArn --zip-file fileb://infra/function.zip --timeout 10 --memory-size 128 --cli-read-timeout 300 | Out-Null
+    --role $NotifierRoleArn --zip-file fileb://infra/build/function.zip --timeout 10 --memory-size 128 --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $NotifierName)) { Fail "create-function $NotifierName failed" }
   Ok "function created (same package, handler src/notifier.handler, no environment variables)"
 } else {
-  Floci lambda update-function-code --function-name $NotifierName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-code --function-name $NotifierName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
   if (-not (Wait-Function $NotifierName)) { Fail "update-function-code $NotifierName did not finish" }
   Ok "function code updated"
 }
@@ -350,23 +354,23 @@ $mailerEnv = @{ Variables = [ordered]@{
   BREVO_SENDER_EMAIL = $cfg.Variables.BREVO_SENDER_EMAIL
   FLOCI_ENDPOINT = "http://host.docker.internal:4566"
 } }
-[IO.File]::WriteAllText((Join-Path $Root "infra\mailer-env.json"), ($mailerEnv | ConvertTo-Json -Depth 5), $Utf8)
+[IO.File]::WriteAllText((Join-Path $Root "infra\build\mailer-env.json"), ($mailerEnv | ConvertTo-Json -Depth 5), $Utf8)
 Floci lambda get-function --function-name $MailerName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Floci lambda create-function --function-name $MailerName --runtime nodejs20.x --handler src/mailer.handler `
-    --role $MailerRoleArn --zip-file fileb://infra/function.zip --timeout 15 --memory-size 128 `
-    --environment file://infra/mailer-env.json --cli-read-timeout 300 | Out-Null
+    --role $MailerRoleArn --zip-file fileb://infra/build/function.zip --timeout 15 --memory-size 128 `
+    --environment file://infra/build/mailer-env.json --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $MailerName)) { Fail "create-function $MailerName failed" }
   Ok "function created (handler src/mailer.handler)"
 } else {
-  Floci lambda update-function-code --function-name $MailerName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-code --function-name $MailerName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
   if (-not (Wait-Function $MailerName)) { Fail "update-function-code $MailerName did not finish" }
   Floci lambda update-function-configuration --function-name $MailerName --role $MailerRoleArn `
-    --environment file://infra/mailer-env.json --timeout 15 --cli-read-timeout 300 | Out-Null
+    --environment file://infra/build/mailer-env.json --timeout 15 --cli-read-timeout 300 | Out-Null
   if (-not (Wait-Function $MailerName)) { Fail "update-function-configuration $MailerName did not finish" }
   Ok "function code + settings updated"
 }
-Remove-Item (Join-Path $Root "infra\mailer-env.json") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Root "infra\build\mailer-env.json") -ErrorAction SilentlyContinue
 $esm = Floci lambda list-event-source-mappings --function-name $MailerName --event-source-arn $QueueArn --query "EventSourceMappings[0].UUID" --output text
 if (-not $esm -or $esm -eq "None") {
   Floci lambda create-event-source-mapping --function-name $MailerName --event-source-arn $QueueArn --batch-size 1 | Out-Null
@@ -381,23 +385,23 @@ $backupEnv = @{ Variables = [ordered]@{
   REPLICA_TABLE = $ReplicaTable
   FLOCI_ENDPOINT = "http://host.docker.internal:4566"
 } }
-[IO.File]::WriteAllText((Join-Path $Root "infra\backup-env.json"), ($backupEnv | ConvertTo-Json -Depth 5), $Utf8)
+[IO.File]::WriteAllText((Join-Path $Root "infra\build\backup-env.json"), ($backupEnv | ConvertTo-Json -Depth 5), $Utf8)
 Floci lambda get-function --function-name $BackupName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Floci lambda create-function --function-name $BackupName --runtime nodejs20.x --handler src/backup.handler `
-    --role $BackupRoleArn --zip-file fileb://infra/function.zip --timeout 60 --memory-size 256 `
-    --environment file://infra/backup-env.json --cli-read-timeout 300 | Out-Null
+    --role $BackupRoleArn --zip-file fileb://infra/build/function.zip --timeout 60 --memory-size 256 `
+    --environment file://infra/build/backup-env.json --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $BackupName)) { Fail "create-function $BackupName failed" }
   Ok "function created (handler src/backup.handler)"
 } else {
-  Floci lambda update-function-code --function-name $BackupName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-code --function-name $BackupName --zip-file fileb://infra/build/function.zip --cli-read-timeout 300 | Out-Null
   if (-not (Wait-Function $BackupName)) { Fail "update-function-code $BackupName did not finish" }
   Floci lambda update-function-configuration --function-name $BackupName --role $BackupRoleArn `
-    --environment file://infra/backup-env.json --timeout 60 --cli-read-timeout 300 | Out-Null
+    --environment file://infra/build/backup-env.json --timeout 60 --cli-read-timeout 300 | Out-Null
   if (-not (Wait-Function $BackupName)) { Fail "update-function-configuration $BackupName did not finish" }
   Ok "function code + settings updated"
 }
-Remove-Item (Join-Path $Root "infra\backup-env.json") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Root "infra\build\backup-env.json") -ErrorAction SilentlyContinue
 
 # Instant updates: issued / revoked events from SNS
 Floci lambda add-permission --function-name $BackupName --statement-id "sns-events" `
@@ -410,19 +414,19 @@ if (-not $sub -or $sub -eq "None") {
 Ok "$EventsTopic -> $BackupName (issued / revoked copied at once)"
 
 # Full sync every 15 minutes: EventBridge Scheduler, through a role that may only invoke this function
-[IO.File]::WriteAllText((Join-Path $Root "infra\schedule-target.tmp.json"), (@{ Arn = $BackupArn; RoleArn = $SchedRoleArn } | ConvertTo-Json -Compress), $Utf8)
-$schedArgs = @("--name", $Schedule, "--schedule-expression", "rate(15 minutes)", "--flexible-time-window", "Mode=OFF", "--target", "file://infra/schedule-target.tmp.json")
+[IO.File]::WriteAllText((Join-Path $Root "infra\build\schedule-target.tmp.json"), (@{ Arn = $BackupArn; RoleArn = $SchedRoleArn } | ConvertTo-Json -Compress), $Utf8)
+$schedArgs = @("--name", $Schedule, "--schedule-expression", "rate(15 minutes)", "--flexible-time-window", "Mode=OFF", "--target", "file://infra/build/schedule-target.tmp.json")
 Floci scheduler get-schedule --name $Schedule 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) { Floci scheduler create-schedule @schedArgs | Out-Null } else { Floci scheduler update-schedule @schedArgs | Out-Null }
 if ($LASTEXITCODE -ne 0) { Fail "EventBridge schedule $Schedule failed" }
-Remove-Item (Join-Path $Root "infra\schedule-target.tmp.json") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Root "infra\build\schedule-target.tmp.json") -ErrorAction SilentlyContinue
 Ok "EventBridge Scheduler: $Schedule -> $BackupName"
 
 # Fill the replica now instead of waiting up to 15 minutes
-Floci lambda invoke --function-name $BackupName --cli-read-timeout 120 infra\backup-result.tmp.json | Out-Null
-if ($LASTEXITCODE -eq 0 -and (Test-Path infra\backup-result.tmp.json)) { Ok "first sync: $(Get-Content infra\backup-result.tmp.json -Raw)" }
+Floci lambda invoke --function-name $BackupName --cli-read-timeout 120 infra\build\backup-result.tmp.json | Out-Null
+if ($LASTEXITCODE -eq 0 -and (Test-Path infra\build\backup-result.tmp.json)) { Ok "first sync: $(Get-Content infra\build\backup-result.tmp.json -Raw)" }
 else { Write-Host "   first sync did not finish now; the schedule will run it" -ForegroundColor DarkYellow }
-Remove-Item infra\backup-result.tmp.json -ErrorAction SilentlyContinue
+Remove-Item infra\build\backup-result.tmp.json -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- 4. REST API
 Step "REST API $ApiName"
@@ -506,8 +510,8 @@ $fmt = '{\"requestId\":\"$context.requestId\",\"ip\":\"$context.identity.sourceI
   { "op": "replace", "path": "/accessLogSettings/destinationArn", "value": "arn:aws:logs:${Region}:${Account}:log-group:$ApiLG" },
   { "op": "replace", "path": "/accessLogSettings/format", "value": "$fmt" }
 ]
-"@ | Set-Content -Encoding ascii infra\stage-patch.json
-Floci apigateway update-stage --rest-api-id $Api --stage-name $Stage --patch-operations file://infra/stage-patch.json | Out-Null
+"@ | Set-Content -Encoding ascii infra\build\stage-patch.json
+Floci apigateway update-stage --rest-api-id $Api --stage-name $Stage --patch-operations file://infra/build/stage-patch.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "   stage settings failed (API still works)" -ForegroundColor DarkYellow }
 else { Ok "50 req/s overall, 5 req/s on verify; access logs -> $ApiLG" }
 
@@ -564,13 +568,13 @@ if ($LASTEXITCODE -eq 0) { Ok "CertificateBackupFailed -> alarm on any failed sy
 
 # ---------------------------------------------------------------- done
 $Url = "$Endpoint/execute-api/$Api/$Stage"
-Remove-Item infra\stage-patch.json -ErrorAction SilentlyContinue
+Remove-Item infra\build\stage-patch.json -ErrorAction SilentlyContinue
 Step "Done"
 Write-Host "   API id : $Api"
 Write-Host "   URL    : $Url" -ForegroundColor Green
 Write-Host "   Test   : curl.exe -i `"$Url/certificates/verify/AAAAAAAAAAAAAAAAAAAA`"   (expect 404)"
-Set-Content -Encoding ascii infra\api-url.txt $Url
-Write-Host "   (URL also saved to infra\api-url.txt)"
+Set-Content -Encoding ascii infra\build\api-url.txt $Url
+Write-Host "   (URL also saved to infra\build\api-url.txt)"
 Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its log group $NotifierLG)"
 Write-Host "   SQS    : $EmailQueue -> $MailerName -> Brevo; failures after 3 tries -> $EmailDlq"
 Write-Host "   Backup : $Schedule + $EventsTopic -> $BackupName -> DynamoDB $ReplicaTable`n"

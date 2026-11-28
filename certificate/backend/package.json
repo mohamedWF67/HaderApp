@@ -5,7 +5,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node --env-file=.env src/server.js",
-    "deploy": "powershell -ExecutionPolicy Bypass -File infra/setup-floci.ps1"
+    "deploy": "powershell -ExecutionPolicy Bypass -File infra/scripts/setup-floci.ps1"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1179.0",

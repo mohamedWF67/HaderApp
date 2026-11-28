@@ -579,3 +579,4 @@ Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its 
 Write-Host "   SQS    : $EmailQueue -> $MailerName -> Brevo; failures after 3 tries -> $EmailDlq"
 Write-Host "   Backup : $Schedule + $EventsTopic -> $BackupName -> DynamoDB $ReplicaTable`n"
 Pop-Location
+exit 0

@@ -3,6 +3,7 @@
     1. IAM roles + least-privilege policies (service + notifier)
     2. CloudWatch log groups (14-day retention)
     2b. SNS topics: certificate-events (issued/revoked) and certificate-alerts (alarms)
+    2c. Secrets Manager: certificate-service/config (DATABASE_URL, BREVO_API_KEY) from infra\secrets.json
     3. Lambda functions: certificate-service and certificate-notifier (SNS subscriber)
     4. REST API "workshop-api" with the 7 certificate routes (+ OPTIONS), deployed to "prod"
     5. Stage throttling + access logs
@@ -10,13 +11,17 @@
 
   Safe to run again: it reuses what already exists and only adds what's missing.
   Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
-  Needs: Floci running, AWS CLI, npm, infra\env.json filled in, infra\trust-policy.json, infra\policy.json
+  Needs: Floci running, AWS CLI, npm, infra\env.json (settings) and infra\secrets.json (secrets) filled in,
+         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json
+  First run after the switch to Secrets Manager: if infra\secrets.json does not exist yet, it is created
+  from the DATABASE_URL / BREVO_API_KEY still in env.json, and those two are then removed from env.json.
 
   Folder layout (paths below are relative to certificate\backend):
     src\     Lambda / Express code (handler: src/index.handler)
     certs\   Supabase root CA, packed into the zip next to src\
     sql\     database scripts (run once in Supabase)
-    infra\   this script, env.json, IAM policies; function.zip and api-url.txt are written here
+    infra\   this script, env.json (settings), secrets.json (secrets, git-ignored), IAM policies;
+             function.zip and api-url.txt are written here
 #>
 param(
   [string]$Endpoint     = "http://localhost:4566",
@@ -55,7 +60,7 @@ Step "Checking Floci and files"
 Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
 $SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
-$SrcFiles += "events.js", "notifier.js"
+$SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js"
 foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
@@ -71,7 +76,7 @@ if ($LASTEXITCODE -ne 0) {
 } else { Ok "role already exists" }
 Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy failed" }
-Ok "least-privilege policy attached (own log group + publish to $EventsTopic only)"
+Ok "least-privilege policy attached (own log group, publish to $EventsTopic, read its own secret)"
 
 Floci iam get-role --role-name $NotifierRole 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -102,26 +107,55 @@ foreach ($t in $EventsArn, $AlertsArn) {
   Ok "$t"
 }
 
-# The service reads the topic from its environment: add it to infra\env.json if missing
+# ---------------------------------------------------------------- 2c. Secrets Manager
+Step "Secrets Manager"
+$SecretName = "certificate-service/config"
+$SecretKeys = "DATABASE_URL", "BREVO_API_KEY"
+$Utf8 = New-Object Text.UTF8Encoding $false
 $cfg = Get-Content infra\env.json -Raw | ConvertFrom-Json
+if (-not (Test-Path infra\secrets.json)) {
+  # First run after the switch: move the secrets out of env.json into infra\secrets.json (git-ignored)
+  $sec = [ordered]@{}
+  foreach ($k in $SecretKeys) { if ($cfg.Variables.$k) { $sec[$k] = $cfg.Variables.$k } }
+  if (-not $sec.Contains("DATABASE_URL")) { Fail "infra\secrets.json is missing (and env.json has no DATABASE_URL to move into it)" }
+  [IO.File]::WriteAllText((Join-Path $Root "infra\secrets.json"), ($sec | ConvertTo-Json), $Utf8)
+  Ok "infra\secrets.json created from the secrets in env.json"
+}
+Floci secretsmanager describe-secret --secret-id $SecretName 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci secretsmanager create-secret --name $SecretName --description "Certificate Service: database URL and Brevo key" `
+    --secret-string file://infra/secrets.json | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "create-secret failed" }
+  Ok "secret $SecretName created (encrypted with the AWS-managed key)"
+} else {
+  Floci secretsmanager put-secret-value --secret-id $SecretName --secret-string file://infra/secrets.json | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "put-secret-value failed" }
+  Ok "secret $SecretName updated from infra\secrets.json"
+}
+
+# Settings only in env.json: the secrets come out, the secret's name and the topic go in
 $changed = $false
-foreach ($kv in @(@("SNS_TOPIC_ARN", $EventsArn), @("SNS_ENDPOINT", "http://host.docker.internal:4566"))) {
+foreach ($k in @($SecretKeys) + "SNS_ENDPOINT") {
+  if ($cfg.Variables.PSObject.Properties[$k]) { $cfg.Variables.PSObject.Properties.Remove($k); $changed = $true }
+}
+foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @("FLOCI_ENDPOINT", "http://host.docker.internal:4566"))) {
   if ($cfg.Variables.($kv[0]) -ne $kv[1]) {
     $cfg.Variables | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
     $changed = $true
   }
 }
 if ($changed) {
-  [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
-  Ok "infra\env.json: SNS_TOPIC_ARN and SNS_ENDPOINT added"
+  [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), $Utf8)
+  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, FLOCI_ENDPOINT; no secrets)"
 }
 
 # ---------------------------------------------------------------- 3. Lambda
 Step "Lambda $FunctionName"
-if (-not (Test-Path "node_modules\serverless-http") -or -not (Test-Path "node_modules\@aws-sdk\client-sns")) {
+$Needed = "serverless-http", "@aws-sdk\client-sns", "@aws-sdk\client-secrets-manager"
+if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) {
   Write-Host "   installing npm packages..." -ForegroundColor DarkGray
   & npm install --omit=dev --no-audit --no-fund | Out-Null
-  if (-not (Test-Path "node_modules\@aws-sdk\client-sns")) { Fail "npm install failed" }
+  if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) { Fail "npm install failed" }
 }
 # Build the zip from a clean copy, leaving out parts of packages Lambda never loads
 # (pdf-lib ships browser bundles + sources; Node only uses its cjs folder) -> much smaller upload.

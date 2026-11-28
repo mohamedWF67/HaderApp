@@ -12,6 +12,12 @@
       "Effect": "Allow",
       "Action": "sns:Publish",
       "Resource": "arn:aws:sns:us-east-1:000000000000:certificate-events"
+    },
+    {
+      "Sid": "ReadItsOwnSecretOnly",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:certificate-service/config-*"
     }
   ]
 }

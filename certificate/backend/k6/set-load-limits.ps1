@@ -17,7 +17,7 @@
 param(
   [switch]$Raise,
   [switch]$Restore,
-  [switch]$NoEmail,                  # with -Raise: remove BREVO_API_KEY so generated certificates send no email
+  [switch]$NoEmail,                  # with -Raise: set EMAIL_DISABLED=true so generated certificates send no email
   [string]$RegistrationFunction = "hader-registration-api",
   [string]$FunctionName = "certificate-service",
   [string]$ApiName      = "workshop-api",
@@ -121,7 +121,7 @@ try {
   foreach ($name in "RATE_LIMIT_VERIFY", "RATE_LIMIT_GENERATE", "RATE_LIMIT_OTHER") {
     $cfg.Variables | Add-Member -NotePropertyName $name -NotePropertyValue $Limit -Force
   }
-  if ($NoEmail) { $cfg.Variables.PSObject.Properties.Remove("BREVO_API_KEY") }
+  if ($NoEmail) { $cfg.Variables | Add-Member -NotePropertyName EMAIL_DISABLED -NotePropertyValue "true" -Force }
   $tmp = "env.loadtest.json"   # holds secrets: deleted straight after the update
   [IO.File]::WriteAllText((Join-Path $backend $tmp), ($cfg | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
   try {
@@ -132,7 +132,7 @@ try {
   }
   Wait-Update
   Write-Host "App rate limits raised to $Limit per minute" -ForegroundColor Yellow
-  if ($NoEmail) { Write-Host "Certificate emails OFF (BREVO_API_KEY removed until -Restore)" -ForegroundColor Yellow }
+  if ($NoEmail) { Write-Host "Certificate emails OFF (EMAIL_DISABLED=true until -Restore)" -ForegroundColor Yellow }
 
   # 2. API Gateway throttling
   $burst = [string]([int]$GatewayRate * 2)

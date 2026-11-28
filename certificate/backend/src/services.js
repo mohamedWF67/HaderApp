@@ -41,8 +41,10 @@ export async function getWorkshop(workshopId, token) {
 const frontendUrl = () => (process.env.FRONTEND_ORIGIN || '').split(',')[0].trim();
 
 async function sendBrevo(kind, certificateId, toEmail, toName, subject, textContent) {
-  if (!process.env.BREVO_API_KEY || !toEmail) {
-    console.log(JSON.stringify({ event: 'email_skipped', kind, certificateId, reason: !toEmail ? 'no email address' : 'BREVO_API_KEY not set' }));
+  const disabled = process.env.EMAIL_DISABLED === 'true'; // set by k6\set-load-limits.ps1 -NoEmail
+  if (disabled || !process.env.BREVO_API_KEY || !toEmail) {
+    const reason = disabled ? 'EMAIL_DISABLED' : !toEmail ? 'no email address' : 'BREVO_API_KEY not set';
+    console.log(JSON.stringify({ event: 'email_skipped', kind, certificateId, reason }));
     return false;
   }
   try {

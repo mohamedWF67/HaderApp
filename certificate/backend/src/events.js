@@ -7,23 +7,11 @@
 // - IAM allows this function sns:Publish on this one topic only (infra/policy.json).
 
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
+import { awsClientOptions } from './aws.js';
 
 let client;
 function sns() {
-  if (!client) {
-    const endpoint = process.env.SNS_ENDPOINT; // set only on Floci (http://host.docker.internal:4566)
-    client = new SNSClient({
-      region: process.env.AWS_REGION || 'us-east-1',
-      ...(endpoint && {
-        endpoint,
-        credentials: {
-          accessKeyId: process.env.AWS_ACCESS_KEY_ID || 'test',
-          secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || 'test',
-          sessionToken: process.env.AWS_SESSION_TOKEN,
-        },
-      }),
-    });
-  }
+  if (!client) client = new SNSClient(awsClientOptions());
   return client;
 }
 

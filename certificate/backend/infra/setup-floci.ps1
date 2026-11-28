@@ -6,8 +6,10 @@
     2c. Secrets Manager (from infra\secrets.json): certificate-service/config (DATABASE_URL) and
         certificate-mailer/config (BREVO_API_KEY) - each function can read only its own secret
     2d. SQS: certificate-emails (+ dead-letter queue certificate-emails-dlq after 3 failed attempts)
+    2e. DynamoDB: certificates-replica (copy of the certificates; verify falls back to it)
     3. Lambda functions: certificate-service, certificate-notifier (SNS subscriber),
-       certificate-mailer (SQS consumer that sends the emails through Brevo)
+       certificate-mailer (SQS consumer that sends the emails through Brevo),
+       certificate-backup (fills the DynamoDB replica: EventBridge Scheduler every 15 min + SNS events)
     4. REST API "workshop-api" with the 7 certificate routes (+ OPTIONS), deployed to "prod"
     5. Stage throttling + access logs
     6. CloudWatch metric filters + alarms (alarms notify the certificate-alerts topic)
@@ -15,7 +17,8 @@
   Safe to run again: it reuses what already exists and only adds what's missing.
   Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
   Needs: Floci running, AWS CLI, npm, infra\env.json (settings) and infra\secrets.json (secrets) filled in,
-         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json, infra\mailer-policy.json
+         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json, infra\mailer-policy.json,
+         infra\backup-policy.json, infra\scheduler-trust-policy.json, infra\scheduler-policy.json
   First run after the switch to Secrets Manager: if infra\secrets.json does not exist yet, it is created
   from the DATABASE_URL / BREVO_API_KEY still in env.json, and those two are then removed from env.json.
 
@@ -35,6 +38,11 @@ param(
   [string]$NotifierRole = "certificate-notifier-role",
   [string]$MailerName   = "certificate-mailer",
   [string]$MailerRole   = "certificate-mailer-role",
+  [string]$BackupName   = "certificate-backup",
+  [string]$BackupRole   = "certificate-backup-role",
+  [string]$SchedRole    = "certificate-scheduler-role",
+  [string]$Schedule     = "certificate-backup-every-15-min",
+  [string]$ReplicaTable = "certificates-replica",
   [string]$ApiName      = "workshop-api",
   [string]$Stage        = "prod"
 )
@@ -57,6 +65,10 @@ $MailerRoleArn = "arn:aws:iam::${Account}:role/$MailerRole"
 $MailerLG = "/aws/lambda/$MailerName"
 $EmailQueue = "certificate-emails"
 $EmailDlq = "certificate-emails-dlq"
+$BackupArn = "arn:aws:lambda:${Region}:${Account}:function:$BackupName"
+$BackupRoleArn = "arn:aws:iam::${Account}:role/$BackupRole"
+$SchedRoleArn = "arn:aws:iam::${Account}:role/$SchedRole"
+$BackupLG = "/aws/lambda/$BackupName"
 $ApiLG    = "/aws/apigateway/$ApiName"
 
 function Floci { & aws --endpoint-url $Endpoint --region $Region @args }
@@ -69,8 +81,9 @@ Step "Checking Floci and files"
 Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
 $SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
-$SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js", "queue.js", "brevo.js", "mailer.js"
-foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "infra\mailer-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
+$SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js", "queue.js", "brevo.js", "mailer.js", "replica.js", "backup.js"
+foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "infra\mailer-policy.json",
+                 "infra\backup-policy.json", "infra\scheduler-trust-policy.json", "infra\scheduler-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
 Ok "Floci is up, files found"
@@ -85,7 +98,7 @@ if ($LASTEXITCODE -ne 0) {
 } else { Ok "role already exists" }
 Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy failed" }
-Ok "least-privilege policy attached (own logs, publish to $EventsTopic, send to $EmailQueue, read its own secret)"
+Ok "least-privilege policy attached (own logs, publish to $EventsTopic, send to $EmailQueue, read its own secret, read $ReplicaTable)"
 
 Floci iam get-role --role-name $NotifierRole 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -107,9 +120,21 @@ Floci iam put-role-policy --role-name $MailerRole --policy-name mailer-policy --
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $MailerRole failed" }
 Ok "${MailerRole}: own logs, read $EmailQueue, read its own secret (no database)"
 
+foreach ($r in @(@($BackupRole, "infra/trust-policy.json", "backup-policy", "infra/backup-policy.json", "own logs, database secret, write $ReplicaTable"),
+                 @($SchedRole, "infra/scheduler-trust-policy.json", "scheduler-policy", "infra/scheduler-policy.json", "may only invoke $BackupName"))) {
+  Floci iam get-role --role-name $r[0] 2>$null | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Floci iam create-role --role-name $r[0] --assume-role-policy-document "file://$($r[1])" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "create-role $($r[0]) failed" }
+  }
+  Floci iam put-role-policy --role-name $r[0] --policy-name $r[2] --policy-document "file://$($r[3])" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $($r[0]) failed" }
+  Ok "$($r[0]): $($r[4])"
+}
+
 # ---------------------------------------------------------------- 2. log groups
 Step "CloudWatch log groups"
-foreach ($lg in $LambdaLG, $NotifierLG, $MailerLG, $ApiLG) {
+foreach ($lg in $LambdaLG, $NotifierLG, $MailerLG, $BackupLG, $ApiLG) {
   Floci logs create-log-group --log-group-name $lg 2>$null | Out-Null
   Floci logs put-retention-policy --log-group-name $lg --retention-in-days 14 | Out-Null
   Ok "$lg (14-day retention)"
@@ -200,12 +225,28 @@ $Queue = Ensure-Queue $EmailQueue @{
 $QueueUrl = $Queue[0]; $QueueArn = $Queue[1]
 Ok "$EmailQueue -> after 3 failed attempts -> $EmailDlq (retry after 60 s, encrypted, 1 day max)"
 
-# Settings only in env.json: the secrets come out, the secret's name, the topic and the queue go in
+# ---------------------------------------------------------------- 2e. DynamoDB replica table
+Step "DynamoDB table $ReplicaTable"
+Floci dynamodb describe-table --table-name $ReplicaTable 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci dynamodb create-table --table-name $ReplicaTable `
+    --attribute-definitions "AttributeName=verificationCode,AttributeType=S" `
+    --key-schema "AttributeName=verificationCode,KeyType=HASH" --billing-mode PAY_PER_REQUEST | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "create-table $ReplicaTable failed" }
+  Floci dynamodb wait table-exists --table-name $ReplicaTable 2>$null
+  Ok "table created (key: verificationCode, on-demand, encrypted at rest by default)"
+} else { Ok "table already exists" }
+# Point-in-time recovery: the replica itself can be restored to any second of the last 35 days (AWS)
+Floci dynamodb update-continuous-backups --table-name $ReplicaTable `
+  --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true 2>$null | Out-Null
+if ($LASTEXITCODE -eq 0) { Ok "point-in-time recovery on" } else { Write-Host "   point-in-time recovery not supported here (skipped)" -ForegroundColor DarkYellow }
+
+# Settings only in env.json: the secrets come out, the secret's name, the topic, the queue and the table go in
 $changed = $false
 foreach ($k in @($SecretKeys) + "SNS_ENDPOINT") {
   if ($cfg.Variables.PSObject.Properties[$k]) { $cfg.Variables.PSObject.Properties.Remove($k); $changed = $true }
 }
-foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @("EMAIL_QUEUE_URL", $QueueUrl), @("FLOCI_ENDPOINT", "http://host.docker.internal:4566"))) {
+foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @("EMAIL_QUEUE_URL", $QueueUrl), @("REPLICA_TABLE", $ReplicaTable), @("FLOCI_ENDPOINT", "http://host.docker.internal:4566"))) {
   if ($cfg.Variables.($kv[0]) -ne $kv[1]) {
     $cfg.Variables | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
     $changed = $true
@@ -213,12 +254,12 @@ foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @
 }
 if ($changed) {
   [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), $Utf8)
-  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, EMAIL_QUEUE_URL, FLOCI_ENDPOINT; no secrets)"
+  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, EMAIL_QUEUE_URL, REPLICA_TABLE, FLOCI_ENDPOINT; no secrets)"
 }
 
 # ---------------------------------------------------------------- 3. Lambda
 Step "Lambda $FunctionName"
-$Needed = "serverless-http", "@aws-sdk\client-sns", "@aws-sdk\client-secrets-manager", "@aws-sdk\client-sqs"
+$Needed = "serverless-http", "@aws-sdk\client-sns", "@aws-sdk\client-secrets-manager", "@aws-sdk\client-sqs", "@aws-sdk\client-dynamodb"
 if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) {
   Write-Host "   installing npm packages..." -ForegroundColor DarkGray
   & npm install --omit=dev --no-audit --no-fund | Out-Null
@@ -332,6 +373,56 @@ if (-not $esm -or $esm -eq "None") {
   if ($LASTEXITCODE -ne 0) { Fail "create-event-source-mapping failed" }
 }
 Ok "$EmailQueue triggers $MailerName (one email per run)"
+
+# ---------------------------------------------------------------- 3d. backup Lambda + EventBridge schedule
+Step "Lambda $BackupName (DynamoDB replica)"
+$backupEnv = @{ Variables = [ordered]@{
+  SECRET_ID = $SecretName
+  REPLICA_TABLE = $ReplicaTable
+  FLOCI_ENDPOINT = "http://host.docker.internal:4566"
+} }
+[IO.File]::WriteAllText((Join-Path $Root "infra\backup-env.json"), ($backupEnv | ConvertTo-Json -Depth 5), $Utf8)
+Floci lambda get-function --function-name $BackupName 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci lambda create-function --function-name $BackupName --runtime nodejs20.x --handler src/backup.handler `
+    --role $BackupRoleArn --zip-file fileb://infra/function.zip --timeout 60 --memory-size 256 `
+    --environment file://infra/backup-env.json --cli-read-timeout 300 | Out-Null
+  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $BackupName)) { Fail "create-function $BackupName failed" }
+  Ok "function created (handler src/backup.handler)"
+} else {
+  Floci lambda update-function-code --function-name $BackupName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  if (-not (Wait-Function $BackupName)) { Fail "update-function-code $BackupName did not finish" }
+  Floci lambda update-function-configuration --function-name $BackupName --role $BackupRoleArn `
+    --environment file://infra/backup-env.json --timeout 60 --cli-read-timeout 300 | Out-Null
+  if (-not (Wait-Function $BackupName)) { Fail "update-function-configuration $BackupName did not finish" }
+  Ok "function code + settings updated"
+}
+Remove-Item (Join-Path $Root "infra\backup-env.json") -ErrorAction SilentlyContinue
+
+# Instant updates: issued / revoked events from SNS
+Floci lambda add-permission --function-name $BackupName --statement-id "sns-events" `
+  --action lambda:InvokeFunction --principal sns.amazonaws.com --source-arn $EventsArn 2>$null | Out-Null
+$sub = Floci sns list-subscriptions-by-topic --topic-arn $EventsArn --query "Subscriptions[?Endpoint=='$BackupArn'].SubscriptionArn | [0]" --output text
+if (-not $sub -or $sub -eq "None") {
+  Floci sns subscribe --topic-arn $EventsArn --protocol lambda --notification-endpoint $BackupArn | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "subscribe $BackupName to $EventsTopic failed" }
+}
+Ok "$EventsTopic -> $BackupName (issued / revoked copied at once)"
+
+# Full sync every 15 minutes: EventBridge Scheduler, through a role that may only invoke this function
+[IO.File]::WriteAllText((Join-Path $Root "infra\schedule-target.tmp.json"), (@{ Arn = $BackupArn; RoleArn = $SchedRoleArn } | ConvertTo-Json -Compress), $Utf8)
+$schedArgs = @("--name", $Schedule, "--schedule-expression", "rate(15 minutes)", "--flexible-time-window", "Mode=OFF", "--target", "file://infra/schedule-target.tmp.json")
+Floci scheduler get-schedule --name $Schedule 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) { Floci scheduler create-schedule @schedArgs | Out-Null } else { Floci scheduler update-schedule @schedArgs | Out-Null }
+if ($LASTEXITCODE -ne 0) { Fail "EventBridge schedule $Schedule failed" }
+Remove-Item (Join-Path $Root "infra\schedule-target.tmp.json") -ErrorAction SilentlyContinue
+Ok "EventBridge Scheduler: $Schedule -> $BackupName"
+
+# Fill the replica now instead of waiting up to 15 minutes
+Floci lambda invoke --function-name $BackupName --cli-read-timeout 120 infra\backup-result.tmp.json | Out-Null
+if ($LASTEXITCODE -eq 0 -and (Test-Path infra\backup-result.tmp.json)) { Ok "first sync: $(Get-Content infra\backup-result.tmp.json -Raw)" }
+else { Write-Host "   first sync did not finish now; the schedule will run it" -ForegroundColor DarkYellow }
+Remove-Item infra\backup-result.tmp.json -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- 4. REST API
 Step "REST API $ApiName"
@@ -463,6 +554,14 @@ Floci cloudwatch put-metric-alarm --alarm-name "cert-EmailDeadLetters" --namespa
   --alarm-description "An email failed 3 times and is in the dead-letter queue" | Out-Null
 if ($LASTEXITCODE -eq 0) { Ok "EmailDeadLetters -> alarm when the DLQ is not empty" }
 
+# Backups: any failed sync raises an alarm
+Floci logs put-metric-filter --log-group-name $BackupLG --filter-name CertificateBackupFailed --filter-pattern '{ $.event = "backup_failed" }' `
+  --metric-transformations "metricName=CertificateBackupFailed,metricNamespace=Certificates,metricValue=1" | Out-Null
+Floci cloudwatch put-metric-alarm --alarm-name "cert-CertificateBackupFailed" --namespace Certificates --metric-name CertificateBackupFailed `
+  --statistic Sum --period 900 --evaluation-periods 1 --threshold 1 --comparison-operator GreaterThanOrEqualToThreshold `
+  --treat-missing-data notBreaching --alarm-actions $AlertsArn --alarm-description "A replica sync to DynamoDB failed" | Out-Null
+if ($LASTEXITCODE -eq 0) { Ok "CertificateBackupFailed -> alarm on any failed sync" }
+
 # ---------------------------------------------------------------- done
 $Url = "$Endpoint/execute-api/$Api/$Stage"
 Remove-Item infra\stage-patch.json -ErrorAction SilentlyContinue
@@ -473,5 +572,6 @@ Write-Host "   Test   : curl.exe -i `"$Url/certificates/verify/AAAAAAAAAAAAAAAAA
 Set-Content -Encoding ascii infra\api-url.txt $Url
 Write-Host "   (URL also saved to infra\api-url.txt)"
 Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its log group $NotifierLG)"
-Write-Host "   SQS    : $EmailQueue -> $MailerName -> Brevo; failures after 3 tries -> $EmailDlq`n"
+Write-Host "   SQS    : $EmailQueue -> $MailerName -> Brevo; failures after 3 tries -> $EmailDlq"
+Write-Host "   Backup : $Schedule + $EventsTopic -> $BackupName -> DynamoDB $ReplicaTable`n"
 Pop-Location

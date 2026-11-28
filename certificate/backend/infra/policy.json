@@ -27,6 +27,12 @@
       "Effect": "Allow",
       "Action": "sqs:SendMessage",
       "Resource": "arn:aws:sqs:us-east-1:000000000000:certificate-emails"
+    },
+    {
+      "Sid": "ReadReplicaForVerifyFallback",
+      "Effect": "Allow",
+      "Action": "dynamodb:GetItem",
+      "Resource": "arn:aws:dynamodb:us-east-1:000000000000:table/certificates-replica"
     }
   ]
 }

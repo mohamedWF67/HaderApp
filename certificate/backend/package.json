@@ -8,6 +8,7 @@
     "deploy": "powershell -ExecutionPolicy Bypass -File infra/setup-floci.ps1"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1179.0",
     "@aws-sdk/client-secrets-manager": "^3.1179.0",
     "@aws-sdk/client-sns": "^3.1179.0",
     "@aws-sdk/client-sqs": "^3.1179.0",

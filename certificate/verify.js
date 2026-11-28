@@ -35,6 +35,10 @@ async function verify(code) {
       detailRow('Issued', formatDate(c.issuedAt)),
       detailRow('Verification code', code)
     );
+    // Database unavailable: the answer came from the backup copy, which may be a few minutes old
+    if (c.source === 'replica') {
+      rows.append(detailRow('Checked against', `Backup copy (last updated ${formatDate(c.replicaSyncedAt)})`));
+    }
     result.hidden = false;
   } catch (err) {
     if (err.status === 404) showMessage(message, 'No certificate matches this code. It may be fake or mistyped.', 'error');

@@ -32,3 +32,6 @@ certificate/backend/infra/secrets.json
 certificate/backend/infra/secret.tmp.json
 certificate/backend/infra/queue-attrs.tmp.json
 certificate/backend/infra/mailer-env.json
+certificate/backend/infra/backup-env.json
+certificate/backend/infra/schedule-target.tmp.json
+certificate/backend/infra/backup-result.tmp.json

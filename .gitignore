@@ -12,11 +12,11 @@ dist/
 package-lock.json
 **\node_modules
 
-certificate/backend/env.json
-certificate/backend/function.zip
+certificate/backend/infra/env.json
+certificate/backend/infra/function.zip
 certificate/backend/event.json
 certificate/backend/out.json
-certificate/backend/api-url.txt
+certificate/backend/infra/api-url.txt
 
 # Backend build files (services/registration)
 checks-result.json
@@ -26,3 +26,5 @@ certificate/backend/env.loadtest.json
 certificate/backend/k6/results-*.json
 certificate/backend/env.registration-loadtest.json
 certificate/backend/k6/.registration-limit
+certificate/backend/infra/stage-patch.json
+certificate/backend/.env

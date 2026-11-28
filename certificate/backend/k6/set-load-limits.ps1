@@ -107,7 +107,7 @@ try {
 
   if ($Restore) {
     Floci lambda update-function-configuration --function-name $FunctionName `
-      --environment file://env.json --cli-read-timeout 300 | Out-Null
+      --environment file://infra/env.json --cli-read-timeout 300 | Out-Null
     Wait-Update
     Write-Host "App rate limits restored (verify 10, generate 10, other 60 per minute), emails on" -ForegroundColor Green
     Set-GatewayThrottling "50" "100" "5" "10"
@@ -117,7 +117,7 @@ try {
   }
 
   # 1. App limiter: env.json + raised RATE_LIMIT_* values
-  $cfg = Get-Content env.json -Raw | ConvertFrom-Json
+  $cfg = Get-Content infra\env.json -Raw | ConvertFrom-Json
   foreach ($name in "RATE_LIMIT_VERIFY", "RATE_LIMIT_GENERATE", "RATE_LIMIT_OTHER") {
     $cfg.Variables | Add-Member -NotePropertyName $name -NotePropertyValue $Limit -Force
   }

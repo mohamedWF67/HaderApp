@@ -1,0 +1,6 @@
+# Keep server-side code, infrastructure scripts and test tooling off the public website.
+# The site only needs the static frontend (index.html, login.html, shared/, registration/,
+# attendance/, certificate/*.html|js|css). The backends run on Floci, not on Vercel.
+
+/services
+/certificate/backend

@@ -43,7 +43,9 @@ function Step($text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cya
 
 # Run an AWS CLI command against Floci; stop with a clear message if it fails.
 function Invoke-Floci([string[]]$CliArgs) {
-  $out = & aws @CliArgs '--endpoint-url' $endpoint '--no-cli-pager' '--output' 'json'
+  # Floci restarts a function's container on every code upload, which can take longer than the
+  # AWS CLI's default 60 s read timeout: wait up to 5 minutes instead of failing.
+  $out = & aws @CliArgs '--endpoint-url' $endpoint '--no-cli-pager' '--output' 'json' '--cli-read-timeout' '300'
   if ($LASTEXITCODE -ne 0) { throw "AWS CLI command failed: aws $($CliArgs -join ' ')" }
   $text = ($out | Out-String).Trim()
   if (!$text) { return $null }
@@ -55,7 +57,7 @@ function Try-Floci([string[]]$CliArgs) {
   $previous = $ErrorActionPreference
   try {
     $ErrorActionPreference = 'Continue'
-    & aws @CliArgs '--endpoint-url' $endpoint '--no-cli-pager' '--output' 'json' 2>&1 | Out-Null
+    & aws @CliArgs '--endpoint-url' $endpoint '--no-cli-pager' '--output' 'json' '--cli-read-timeout' '300' 2>&1 | Out-Null
     return ($LASTEXITCODE -eq 0)
   } finally { $ErrorActionPreference = $previous }
 }

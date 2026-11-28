@@ -6,6 +6,19 @@ const { rateLimit } = require('./middleware/rateLimit');
 
 const app = express();
 
+app.disable('x-powered-by'); // don't advertise that the API runs on Express
+
+// Security headers on every API answer 
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store'
+  });
+  next();
+});
 // CORS: only our own frontend may call this API from a browser.
 const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 app.use((req, res, next) => {

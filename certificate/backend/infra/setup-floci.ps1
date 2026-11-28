@@ -1,11 +1,12 @@
 <#
   setup-floci.ps1  -  (re)creates everything the Certificate Service needs on Floci:
-    1. IAM role + least-privilege policy
+    1. IAM roles + least-privilege policies (service + notifier)
     2. CloudWatch log groups (14-day retention)
-    3. Lambda function (zips src\ + certs\ + node_modules, uploads it, sets infra\env.json)
+    2b. SNS topics: certificate-events (issued/revoked) and certificate-alerts (alarms)
+    3. Lambda functions: certificate-service and certificate-notifier (SNS subscriber)
     4. REST API "workshop-api" with the 7 certificate routes (+ OPTIONS), deployed to "prod"
     5. Stage throttling + access logs
-    6. CloudWatch metric filters + alarms
+    6. CloudWatch metric filters + alarms (alarms notify the certificate-alerts topic)
 
   Safe to run again: it reuses what already exists and only adds what's missing.
   Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
@@ -22,6 +23,8 @@ param(
   [string]$Region       = "us-east-1",
   [string]$FunctionName = "certificate-service",
   [string]$RoleName     = "certificate-service-role",
+  [string]$NotifierName = "certificate-notifier",
+  [string]$NotifierRole = "certificate-notifier-role",
   [string]$ApiName      = "workshop-api",
   [string]$Stage        = "prod"
 )
@@ -35,6 +38,11 @@ $Account  = "000000000000"
 $FnArn    = "arn:aws:lambda:${Region}:${Account}:function:$FunctionName"
 $RoleArn  = "arn:aws:iam::${Account}:role/$RoleName"
 $LambdaLG = "/aws/lambda/$FunctionName"
+$NotifierArn = "arn:aws:lambda:${Region}:${Account}:function:$NotifierName"
+$NotifierRoleArn = "arn:aws:iam::${Account}:role/$NotifierRole"
+$NotifierLG = "/aws/lambda/$NotifierName"
+$EventsTopic = "certificate-events"
+$AlertsTopic = "certificate-alerts"
 $ApiLG    = "/aws/apigateway/$ApiName"
 
 function Floci { & aws --endpoint-url $Endpoint --region $Region @args }
@@ -47,7 +55,8 @@ Step "Checking Floci and files"
 Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
 $SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
-foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
+$SrcFiles += "events.js", "notifier.js"
+foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
 Ok "Floci is up, files found"
@@ -62,22 +71,57 @@ if ($LASTEXITCODE -ne 0) {
 } else { Ok "role already exists" }
 Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy failed" }
-Ok "least-privilege policy attached (own log group only)"
+Ok "least-privilege policy attached (own log group + publish to $EventsTopic only)"
+
+Floci iam get-role --role-name $NotifierRole 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci iam create-role --role-name $NotifierRole --assume-role-policy-document file://infra/trust-policy.json | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "create-role $NotifierRole failed" }
+  Ok "role $NotifierRole created"
+}
+Floci iam put-role-policy --role-name $NotifierRole --policy-name notifier-policy --policy-document file://infra/notifier-policy.json | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $NotifierRole failed" }
+Ok "${NotifierRole}: own log group only (no database, no secrets)"
 
 # ---------------------------------------------------------------- 2. log groups
 Step "CloudWatch log groups"
-foreach ($lg in $LambdaLG, $ApiLG) {
+foreach ($lg in $LambdaLG, $NotifierLG, $ApiLG) {
   Floci logs create-log-group --log-group-name $lg 2>$null | Out-Null
   Floci logs put-retention-policy --log-group-name $lg --retention-in-days 14 | Out-Null
   Ok "$lg (14-day retention)"
 }
 
+# ---------------------------------------------------------------- 2b. SNS topics
+Step "SNS topics"
+$EventsArn = Floci sns create-topic --name $EventsTopic --query TopicArn --output text   # returns the existing one if it exists
+$AlertsArn = Floci sns create-topic --name $AlertsTopic --query TopicArn --output text
+if (-not $EventsArn -or -not $AlertsArn) { Fail "create-topic failed" }
+foreach ($t in $EventsArn, $AlertsArn) {
+  # Encrypt messages at rest with the AWS-managed SNS key (may be recorded only on Floci)
+  Floci sns set-topic-attributes --topic-arn $t --attribute-name KmsMasterKeyId --attribute-value alias/aws/sns 2>$null | Out-Null
+  Ok "$t"
+}
+
+# The service reads the topic from its environment: add it to infra\env.json if missing
+$cfg = Get-Content infra\env.json -Raw | ConvertFrom-Json
+$changed = $false
+foreach ($kv in @(@("SNS_TOPIC_ARN", $EventsArn), @("SNS_ENDPOINT", "http://host.docker.internal:4566"))) {
+  if ($cfg.Variables.($kv[0]) -ne $kv[1]) {
+    $cfg.Variables | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
+    $changed = $true
+  }
+}
+if ($changed) {
+  [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+  Ok "infra\env.json: SNS_TOPIC_ARN and SNS_ENDPOINT added"
+}
+
 # ---------------------------------------------------------------- 3. Lambda
 Step "Lambda $FunctionName"
-if (-not (Test-Path "node_modules\serverless-http")) {
+if (-not (Test-Path "node_modules\serverless-http") -or -not (Test-Path "node_modules\@aws-sdk\client-sns")) {
   Write-Host "   installing npm packages..." -ForegroundColor DarkGray
   & npm install --omit=dev --no-audit --no-fund | Out-Null
-  if (-not (Test-Path "node_modules\serverless-http")) { Fail "npm install failed" }
+  if (-not (Test-Path "node_modules\@aws-sdk\client-sns")) { Fail "npm install failed" }
 }
 # Build the zip from a clean copy, leaving out parts of packages Lambda never loads
 # (pdf-lib ships browser bundles + sources; Node only uses its cjs folder) -> much smaller upload.
@@ -100,9 +144,9 @@ Ok ("$Zip built ({0:N1} MB)" -f ((Get-Item $Zip).Length / 1MB))
 
 # Floci restarts the function's container on every code change, which can take longer than the
 # AWS CLI's default 60 s read timeout. Wait longer, then confirm the update really finished.
-function Wait-Function {
+function Wait-Function([string]$fn = $FunctionName) {
   for ($i = 0; $i -lt 40; $i++) {
-    $status = Floci lambda get-function-configuration --function-name $FunctionName --query "LastUpdateStatus" --output text 2>$null
+    $status = Floci lambda get-function-configuration --function-name $fn --query "LastUpdateStatus" --output text 2>$null
     if ($LASTEXITCODE -eq 0 -and $status -in @("Successful", "None", "null", "")) { return $true }
     if ($status -eq "Failed") { return $false }
     Start-Sleep -Seconds 3
@@ -132,6 +176,30 @@ if ($LASTEXITCODE -ne 0) {
 # Cap how far the function can scale during a flood: limits cost and Supabase connections (threat 6)
 Floci lambda put-function-concurrency --function-name $FunctionName --reserved-concurrent-executions 20 | Out-Null
 if ($LASTEXITCODE -eq 0) { Ok "reserved concurrency: 20 (flood cap)" } else { Write-Host "   concurrency cap not set" -ForegroundColor DarkYellow }
+
+# ---------------------------------------------------------------- 3b. notifier Lambda + SNS subscriptions
+Step "Lambda $NotifierName (SNS subscriber)"
+Floci lambda get-function --function-name $NotifierName 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci lambda create-function --function-name $NotifierName --runtime nodejs20.x --handler src/notifier.handler `
+    --role $NotifierRoleArn --zip-file fileb://infra/function.zip --timeout 10 --memory-size 128 --cli-read-timeout 300 | Out-Null
+  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $NotifierName)) { Fail "create-function $NotifierName failed" }
+  Ok "function created (same package, handler src/notifier.handler, no environment variables)"
+} else {
+  Floci lambda update-function-code --function-name $NotifierName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  if (-not (Wait-Function $NotifierName)) { Fail "update-function-code $NotifierName did not finish" }
+  Ok "function code updated"
+}
+foreach ($t in @(@("events", $EventsArn), @("alerts", $AlertsArn))) {
+  Floci lambda add-permission --function-name $NotifierName --statement-id "sns-$($t[0])" `
+    --action lambda:InvokeFunction --principal sns.amazonaws.com --source-arn $t[1] 2>$null | Out-Null
+  $existing = Floci sns list-subscriptions-by-topic --topic-arn $t[1] --query "Subscriptions[?Endpoint=='$NotifierArn'].SubscriptionArn | [0]" --output text
+  if (-not $existing -or $existing -eq "None") {
+    Floci sns subscribe --topic-arn $t[1] --protocol lambda --notification-endpoint $NotifierArn | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "subscribe to $($t[1]) failed" }
+  }
+  Ok "$($t[1]) -> $NotifierName"
+}
 
 # ---------------------------------------------------------------- 4. REST API
 Step "REST API $ApiName"
@@ -237,7 +305,7 @@ foreach ($f in $filters) {
   Floci cloudwatch put-metric-alarm --alarm-name "cert-$($f[0])" --namespace Certificates --metric-name $f[0] `
     --statistic Sum --period 300 --evaluation-periods 1 --threshold $f[2] `
     --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data notBreaching `
-    --alarm-description $f[3] | Out-Null
+    --alarm-actions $AlertsArn --alarm-description $f[3] | Out-Null
   if ($LASTEXITCODE -eq 0) { Ok "$($f[0]) -> alarm at $($f[2]) in 5 min" } else { Write-Host "   $($f[0]) failed" -ForegroundColor DarkYellow }
 }
 
@@ -246,7 +314,7 @@ foreach ($m in @(@("Errors", 1, "certificate Lambda errors (crashes / 500s)"), @
   Floci cloudwatch put-metric-alarm --alarm-name "cert-Lambda$($m[0])" --namespace AWS/Lambda --metric-name $m[0] `
     --dimensions "Name=FunctionName,Value=$FunctionName" --statistic Sum --period 300 --evaluation-periods 1 `
     --threshold $m[1] --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data notBreaching `
-    --alarm-description $m[2] | Out-Null
+    --alarm-actions $AlertsArn --alarm-description $m[2] | Out-Null
   if ($LASTEXITCODE -eq 0) { Ok "Lambda $($m[0]) -> alarm at $($m[1]) in 5 min" } else { Write-Host "   Lambda $($m[0]) alarm failed" -ForegroundColor DarkYellow }
 }
 
@@ -258,5 +326,6 @@ Write-Host "   API id : $Api"
 Write-Host "   URL    : $Url" -ForegroundColor Green
 Write-Host "   Test   : curl.exe -i `"$Url/certificates/verify/AAAAAAAAAAAAAAAAAAAA`"   (expect 404)"
 Set-Content -Encoding ascii infra\api-url.txt $Url
-Write-Host "   (URL also saved to infra\api-url.txt)`n"
+Write-Host "   (URL also saved to infra\api-url.txt)"
+Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its log group $NotifierLG)`n"
 Pop-Location

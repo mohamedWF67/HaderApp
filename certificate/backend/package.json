@@ -8,6 +8,7 @@
     "deploy": "powershell -ExecutionPolicy Bypass -File infra/setup-floci.ps1"
   },
   "dependencies": {
+    "@aws-sdk/client-sns": "^3.1179.0",
     "express": "^5.3.0",
     "jose": "^5.9.6",
     "pdf-lib": "^1.17.1",

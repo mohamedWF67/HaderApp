@@ -6,6 +6,12 @@
       "Effect": "Allow",
       "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
       "Resource": "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/certificate-service:*"
+    },
+    {
+      "Sid": "PublishCertificateEventsOnly",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:certificate-events"
     }
   ]
 }

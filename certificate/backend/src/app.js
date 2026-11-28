@@ -16,6 +16,7 @@ import { getUser, AuthError } from './auth.js';
 import * as db from './db.js';
 import { getAttendance, getWorkshop, sendEmail, sendRevokedEmail, UpstreamError } from './services.js';
 import { makePdf } from './pdf.js';
+import { publishEvent } from './events.js';
 
 const ALLOWED_ORIGINS = (process.env.FRONTEND_ORIGIN || '').split(',').map((o) => o.trim()).filter(Boolean);
 
@@ -177,6 +178,7 @@ router.post('/', attendee, async (req, res) => {
   if (!cert) throw new ApiError(409, 'You already have a certificate for this workshop'); // two clicks at once
 
   console.log(JSON.stringify({ event: 'certificate_issued', certificateId: cert.certificate_id, userId: user.userId }));
+  await publishEvent('CertificateIssued', { certificateId: cert.certificate_id, workshopId: Number(workshopId) });
   const emailSent = await sendEmail(user.email, user.name, cert);
   res.status(201).json({ ...cert, emailSent });
 });
@@ -218,6 +220,7 @@ router.patch('/:id/revoke', organizer, async (req, res) => {
   const updated = await db.revoke(id, req.user.userId, reason);
   if (!updated) throw new ApiError(409, 'This certificate is already revoked'); // two clicks at once
   console.log(JSON.stringify({ event: 'certificate_revoked', certificateId: id, workshopId: cert.workshop_id, userId: req.user.userId }));
+  await publishEvent('CertificateRevoked', { certificateId: id, workshopId: Number(cert.workshop_id) });
 
   // Tell the attendee (Brevo). A failed lookup or email never undoes the revoke.
   let emailSent = false;

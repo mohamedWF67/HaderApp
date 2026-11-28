@@ -2,14 +2,20 @@
   setup-floci.ps1  -  (re)creates everything the Certificate Service needs on Floci:
     1. IAM role + least-privilege policy
     2. CloudWatch log groups (14-day retention)
-    3. Lambda function (zips the code, uploads it, sets env.json)
+    3. Lambda function (zips src\ + certs\ + node_modules, uploads it, sets infra\env.json)
     4. REST API "workshop-api" with the 7 certificate routes (+ OPTIONS), deployed to "prod"
     5. Stage throttling + access logs
     6. CloudWatch metric filters + alarms
 
   Safe to run again: it reuses what already exists and only adds what's missing.
-  Run from the certificate-backend folder:   .\setup-floci.ps1
-  Needs: Floci running, AWS CLI, npm, env.json filled in, infra\trust-policy.json, infra\policy.json
+  Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
+  Needs: Floci running, AWS CLI, npm, infra\env.json filled in, infra\trust-policy.json, infra\policy.json
+
+  Folder layout (paths below are relative to certificate\backend):
+    src\     Lambda / Express code (handler: src/index.handler)
+    certs\   Supabase root CA, packed into the zip next to src\
+    sql\     database scripts (run once in Supabase)
+    infra\   this script, env.json, IAM policies; function.zip and api-url.txt are written here
 #>
 param(
   [string]$Endpoint     = "http://localhost:4566",
@@ -21,7 +27,9 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
-Push-Location $PSScriptRoot
+$Root = Split-Path $PSScriptRoot -Parent   # certificate\backend
+Push-Location $Root
+$Handler = "src/index.handler"
 $env:AWS_ACCESS_KEY_ID = "test"; $env:AWS_SECRET_ACCESS_KEY = "test"; $env:AWS_DEFAULT_REGION = $Region
 $Account  = "000000000000"
 $FnArn    = "arn:aws:lambda:${Region}:${Account}:function:$FunctionName"
@@ -38,7 +46,8 @@ function Fail($text) { Write-Host "   $text" -ForegroundColor Red; Pop-Location;
 Step "Checking Floci and files"
 Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
-foreach ($f in "env.json", "infra\trust-policy.json", "infra\policy.json", "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js", "package.json", "certs\prod-ca-2021.crt") {
+$SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
+foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
 Ok "Floci is up, files found"
@@ -75,16 +84,19 @@ if (-not (Test-Path "node_modules\serverless-http")) {
 $Build = Join-Path $env:TEMP "certificate-build"
 Remove-Item $Build -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $Build | Out-Null
-Copy-Item index.js, app.js, auth.js, db.js, services.js, pdf.js, package.json $Build
+New-Item -ItemType Directory (Join-Path $Build "src") | Out-Null
+Copy-Item ($SrcFiles | ForEach-Object { "src\$_" }) (Join-Path $Build "src")   # server.js (local only) is left out
+Copy-Item package.json $Build
 Copy-Item certs, node_modules $Build -Recurse
 foreach ($d in "pdf-lib\dist", "pdf-lib\es", "pdf-lib\src", "pdf-lib\ts3.4", "@pdf-lib\standard-fonts\dist", "@pdf-lib\upng\dist") {
   Remove-Item (Join-Path $Build "node_modules\$d") -Recurse -Force -ErrorAction SilentlyContinue
 }
-Remove-Item function.zip -ErrorAction SilentlyContinue
-& tar -a -c -f function.zip -C $Build index.js app.js auth.js db.js services.js pdf.js package.json certs node_modules
+$Zip = "infra\function.zip"
+Remove-Item $Zip -ErrorAction SilentlyContinue
+& tar -a -c -f $Zip -C $Build src package.json certs node_modules
 Remove-Item $Build -Recurse -Force -ErrorAction SilentlyContinue
-if (-not (Test-Path function.zip)) { Fail "could not create function.zip" }
-Ok ("function.zip built ({0:N1} MB)" -f ((Get-Item function.zip).Length / 1MB))
+if (-not (Test-Path $Zip)) { Fail "could not create $Zip" }
+Ok ("$Zip built ({0:N1} MB)" -f ((Get-Item $Zip).Length / 1MB))
 
 # Floci restarts the function's container on every code change, which can take longer than the
 # AWS CLI's default 60 s read timeout. Wait longer, then confirm the update really finished.
@@ -100,21 +112,21 @@ function Wait-Function {
 
 Floci lambda get-function --function-name $FunctionName 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  Floci lambda create-function --function-name $FunctionName --runtime nodejs20.x --handler index.handler `
-    --role $RoleArn --zip-file fileb://function.zip --timeout 10 --memory-size 256 `
-    --environment file://env.json --cli-read-timeout 300 | Out-Null
+  Floci lambda create-function --function-name $FunctionName --runtime nodejs20.x --handler $Handler `
+    --role $RoleArn --zip-file fileb://infra/function.zip --timeout 10 --memory-size 256 `
+    --environment file://infra/env.json --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "create-function failed" }
   Ok "function created"
 } else {
-  Floci lambda update-function-code --function-name $FunctionName --zip-file fileb://function.zip --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-code --function-name $FunctionName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Host "   upload slow to answer - checking whether it finished..." -ForegroundColor DarkYellow }
   if (-not (Wait-Function)) { Fail "update-function-code did not finish" }
   Ok "function code updated"
-  Floci lambda update-function-configuration --function-name $FunctionName --role $RoleArn `
-    --environment file://env.json --timeout 10 --memory-size 256 --cli-read-timeout 300 | Out-Null
+  Floci lambda update-function-configuration --function-name $FunctionName --role $RoleArn --handler $Handler `
+    --environment file://infra/env.json --timeout 10 --memory-size 256 --cli-read-timeout 300 | Out-Null
   if ($LASTEXITCODE -ne 0 -and -not (Wait-Function)) { Fail "update-function-configuration failed" }
   if (-not (Wait-Function)) { Fail "settings update did not finish" }
-  Ok "function settings updated (env.json, role, timeout)"
+  Ok "function settings updated (handler $Handler, env.json, role, timeout)"
 }
 
 # Cap how far the function can scale during a flood: limits cost and Supabase connections (threat 6)
@@ -203,8 +215,8 @@ $fmt = '{\"requestId\":\"$context.requestId\",\"ip\":\"$context.identity.sourceI
   { "op": "replace", "path": "/accessLogSettings/destinationArn", "value": "arn:aws:logs:${Region}:${Account}:log-group:$ApiLG" },
   { "op": "replace", "path": "/accessLogSettings/format", "value": "$fmt" }
 ]
-"@ | Set-Content -Encoding ascii stage-patch.json
-Floci apigateway update-stage --rest-api-id $Api --stage-name $Stage --patch-operations file://stage-patch.json | Out-Null
+"@ | Set-Content -Encoding ascii infra\stage-patch.json
+Floci apigateway update-stage --rest-api-id $Api --stage-name $Stage --patch-operations file://infra/stage-patch.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "   stage settings failed (API still works)" -ForegroundColor DarkYellow }
 else { Ok "50 req/s overall, 5 req/s on verify; access logs -> $ApiLG" }
 
@@ -240,11 +252,11 @@ foreach ($m in @(@("Errors", 1, "certificate Lambda errors (crashes / 500s)"), @
 
 # ---------------------------------------------------------------- done
 $Url = "$Endpoint/execute-api/$Api/$Stage"
-Remove-Item stage-patch.json -ErrorAction SilentlyContinue
+Remove-Item infra\stage-patch.json -ErrorAction SilentlyContinue
 Step "Done"
 Write-Host "   API id : $Api"
 Write-Host "   URL    : $Url" -ForegroundColor Green
 Write-Host "   Test   : curl.exe -i `"$Url/certificates/verify/AAAAAAAAAAAAAAAAAAAA`"   (expect 404)"
-Set-Content -Encoding ascii api-url.txt $Url
-Write-Host "   (URL also saved to api-url.txt)`n"
+Set-Content -Encoding ascii infra\api-url.txt $Url
+Write-Host "   (URL also saved to infra\api-url.txt)`n"
 Pop-Location

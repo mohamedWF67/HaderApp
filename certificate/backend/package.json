@@ -2,7 +2,11 @@
   "name": "certificate-backend",
   "version": "1.0.0",
   "type": "module",
-  "main": "index.js",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file=.env src/server.js",
+    "deploy": "powershell -ExecutionPolicy Bypass -File infra/setup-floci.ps1"
+  },
   "dependencies": {
     "express": "^5.3.0",
     "jose": "^5.9.6",

@@ -3,8 +3,11 @@
     1. IAM roles + least-privilege policies (service + notifier)
     2. CloudWatch log groups (14-day retention)
     2b. SNS topics: certificate-events (issued/revoked) and certificate-alerts (alarms)
-    2c. Secrets Manager: certificate-service/config (DATABASE_URL, BREVO_API_KEY) from infra\secrets.json
-    3. Lambda functions: certificate-service and certificate-notifier (SNS subscriber)
+    2c. Secrets Manager (from infra\secrets.json): certificate-service/config (DATABASE_URL) and
+        certificate-mailer/config (BREVO_API_KEY) - each function can read only its own secret
+    2d. SQS: certificate-emails (+ dead-letter queue certificate-emails-dlq after 3 failed attempts)
+    3. Lambda functions: certificate-service, certificate-notifier (SNS subscriber),
+       certificate-mailer (SQS consumer that sends the emails through Brevo)
     4. REST API "workshop-api" with the 7 certificate routes (+ OPTIONS), deployed to "prod"
     5. Stage throttling + access logs
     6. CloudWatch metric filters + alarms (alarms notify the certificate-alerts topic)
@@ -12,7 +15,7 @@
   Safe to run again: it reuses what already exists and only adds what's missing.
   Run from certificate\backend:   .\infra\setup-floci.ps1     (or: npm run deploy)
   Needs: Floci running, AWS CLI, npm, infra\env.json (settings) and infra\secrets.json (secrets) filled in,
-         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json
+         infra\trust-policy.json, infra\policy.json, infra\notifier-policy.json, infra\mailer-policy.json
   First run after the switch to Secrets Manager: if infra\secrets.json does not exist yet, it is created
   from the DATABASE_URL / BREVO_API_KEY still in env.json, and those two are then removed from env.json.
 
@@ -30,6 +33,8 @@ param(
   [string]$RoleName     = "certificate-service-role",
   [string]$NotifierName = "certificate-notifier",
   [string]$NotifierRole = "certificate-notifier-role",
+  [string]$MailerName   = "certificate-mailer",
+  [string]$MailerRole   = "certificate-mailer-role",
   [string]$ApiName      = "workshop-api",
   [string]$Stage        = "prod"
 )
@@ -48,6 +53,10 @@ $NotifierRoleArn = "arn:aws:iam::${Account}:role/$NotifierRole"
 $NotifierLG = "/aws/lambda/$NotifierName"
 $EventsTopic = "certificate-events"
 $AlertsTopic = "certificate-alerts"
+$MailerRoleArn = "arn:aws:iam::${Account}:role/$MailerRole"
+$MailerLG = "/aws/lambda/$MailerName"
+$EmailQueue = "certificate-emails"
+$EmailDlq = "certificate-emails-dlq"
 $ApiLG    = "/aws/apigateway/$ApiName"
 
 function Floci { & aws --endpoint-url $Endpoint --region $Region @args }
@@ -60,8 +69,8 @@ Step "Checking Floci and files"
 Floci sts get-caller-identity --query Account --output text | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "Cannot reach Floci at $Endpoint - is it running?" }
 $SrcFiles = "index.js", "app.js", "auth.js", "db.js", "services.js", "pdf.js"
-$SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js"
-foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
+$SrcFiles += "events.js", "notifier.js", "secrets.js", "aws.js", "queue.js", "brevo.js", "mailer.js"
+foreach ($f in @("infra\env.json", "infra\trust-policy.json", "infra\policy.json", "infra\notifier-policy.json", "infra\mailer-policy.json", "package.json", "certs\prod-ca-2021.crt") + ($SrcFiles | ForEach-Object { "src\$_" })) {
   if (-not (Test-Path $f)) { Fail "Missing file: $f" }
 }
 Ok "Floci is up, files found"
@@ -76,7 +85,7 @@ if ($LASTEXITCODE -ne 0) {
 } else { Ok "role already exists" }
 Floci iam put-role-policy --role-name $RoleName --policy-name certificate-policy --policy-document file://infra/policy.json | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy failed" }
-Ok "least-privilege policy attached (own log group, publish to $EventsTopic, read its own secret)"
+Ok "least-privilege policy attached (own logs, publish to $EventsTopic, send to $EmailQueue, read its own secret)"
 
 Floci iam get-role --role-name $NotifierRole 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -88,9 +97,19 @@ Floci iam put-role-policy --role-name $NotifierRole --policy-name notifier-polic
 if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $NotifierRole failed" }
 Ok "${NotifierRole}: own log group only (no database, no secrets)"
 
+Floci iam get-role --role-name $MailerRole 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci iam create-role --role-name $MailerRole --assume-role-policy-document file://infra/trust-policy.json | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "create-role $MailerRole failed" }
+  Ok "role $MailerRole created"
+}
+Floci iam put-role-policy --role-name $MailerRole --policy-name mailer-policy --policy-document file://infra/mailer-policy.json | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "put-role-policy $MailerRole failed" }
+Ok "${MailerRole}: own logs, read $EmailQueue, read its own secret (no database)"
+
 # ---------------------------------------------------------------- 2. log groups
 Step "CloudWatch log groups"
-foreach ($lg in $LambdaLG, $NotifierLG, $ApiLG) {
+foreach ($lg in $LambdaLG, $NotifierLG, $MailerLG, $ApiLG) {
   Floci logs create-log-group --log-group-name $lg 2>$null | Out-Null
   Floci logs put-retention-policy --log-group-name $lg --retention-in-days 14 | Out-Null
   Ok "$lg (14-day retention)"
@@ -121,24 +140,72 @@ if (-not (Test-Path infra\secrets.json)) {
   [IO.File]::WriteAllText((Join-Path $Root "infra\secrets.json"), ($sec | ConvertTo-Json), $Utf8)
   Ok "infra\secrets.json created from the secrets in env.json"
 }
-Floci secretsmanager describe-secret --secret-id $SecretName 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Floci secretsmanager create-secret --name $SecretName --description "Certificate Service: database URL and Brevo key" `
-    --secret-string file://infra/secrets.json | Out-Null
-  if ($LASTEXITCODE -ne 0) { Fail "create-secret failed" }
-  Ok "secret $SecretName created (encrypted with the AWS-managed key)"
-} else {
-  Floci secretsmanager put-secret-value --secret-id $SecretName --secret-string file://infra/secrets.json | Out-Null
-  if ($LASTEXITCODE -ne 0) { Fail "put-secret-value failed" }
-  Ok "secret $SecretName updated from infra\secrets.json"
+# One secret per function, so each can read only what it needs (least privilege)
+$MailerSecret = "certificate-mailer/config"
+$all = Get-Content infra\secrets.json -Raw | ConvertFrom-Json
+function Ensure-Secret([string]$name, [string[]]$keys, [string]$description) {
+  $part = [ordered]@{}
+  foreach ($k in $keys) { if ($all.$k) { $part[$k] = $all.$k } }
+  $tmp = "infra\secret.tmp.json"   # holds a secret: deleted straight after use
+  [IO.File]::WriteAllText((Join-Path $Root $tmp), ($part | ConvertTo-Json), $Utf8)
+  try {
+    Floci secretsmanager describe-secret --secret-id $name 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Floci secretsmanager create-secret --name $name --description $description --secret-string file://infra/secret.tmp.json | Out-Null
+      if ($LASTEXITCODE -ne 0) { Fail "create-secret $name failed" }
+      Ok "secret $name created ($($keys -join ', '))"
+    } else {
+      Floci secretsmanager put-secret-value --secret-id $name --secret-string file://infra/secret.tmp.json | Out-Null
+      if ($LASTEXITCODE -ne 0) { Fail "put-secret-value $name failed" }
+      Ok "secret $name updated ($($keys -join ', '))"
+    }
+  } finally {
+    Remove-Item (Join-Path $Root $tmp) -ErrorAction SilentlyContinue
+  }
 }
+Ensure-Secret $SecretName @("DATABASE_URL") "Certificate Service: database connection"
+Ensure-Secret $MailerSecret @("BREVO_API_KEY") "Certificate mailer: Brevo API key"
 
-# Settings only in env.json: the secrets come out, the secret's name and the topic go in
+# ---------------------------------------------------------------- 2d. SQS queues
+Step "SQS queues"
+function Ensure-Queue([string]$name, [hashtable]$attrs) {
+  $tmp = "infra\queue-attrs.tmp.json"
+  [IO.File]::WriteAllText((Join-Path $Root $tmp), ($attrs | ConvertTo-Json -Compress), $Utf8)
+  $url = Floci sqs get-queue-url --queue-name $name --query QueueUrl --output text 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $url) {
+    $url = Floci sqs create-queue --queue-name $name --attributes file://infra/queue-attrs.tmp.json --query QueueUrl --output text
+    if ($LASTEXITCODE -ne 0) {
+      # Emulator may not know the encryption attribute: create without it rather than stop
+      $attrs.Remove("SqsManagedSseEnabled")
+      [IO.File]::WriteAllText((Join-Path $Root $tmp), ($attrs | ConvertTo-Json -Compress), $Utf8)
+      $url = Floci sqs create-queue --queue-name $name --attributes file://infra/queue-attrs.tmp.json --query QueueUrl --output text
+      if ($LASTEXITCODE -ne 0) { Fail "create-queue $name failed" }
+      Write-Host "   $name created without SqsManagedSseEnabled (not supported by the emulator)" -ForegroundColor DarkYellow
+    }
+  } else {
+    Floci sqs set-queue-attributes --queue-url $url --attributes file://infra/queue-attrs.tmp.json 2>$null | Out-Null
+  }
+  Remove-Item (Join-Path $Root $tmp) -ErrorAction SilentlyContinue
+  $arn = Floci sqs get-queue-attributes --queue-url $url --attribute-names QueueArn --query Attributes.QueueArn --output text
+  return @($url, $arn)
+}
+# Dead-letter queue: failed emails are kept 14 days for inspection
+$Dlq = Ensure-Queue $EmailDlq @{ MessageRetentionPeriod = "1209600"; SqsManagedSseEnabled = "true" }
+Ok "$EmailDlq (keeps failed emails 14 days, encrypted)"
+# Main queue: retried up to 3 times, then moved to the DLQ; 1 day max (messages hold an email address)
+$Redrive = @{ deadLetterTargetArn = $Dlq[1]; maxReceiveCount = "3" } | ConvertTo-Json -Compress
+$Queue = Ensure-Queue $EmailQueue @{
+  VisibilityTimeout = "60"; MessageRetentionPeriod = "86400"; SqsManagedSseEnabled = "true"; RedrivePolicy = $Redrive
+}
+$QueueUrl = $Queue[0]; $QueueArn = $Queue[1]
+Ok "$EmailQueue -> after 3 failed attempts -> $EmailDlq (retry after 60 s, encrypted, 1 day max)"
+
+# Settings only in env.json: the secrets come out, the secret's name, the topic and the queue go in
 $changed = $false
 foreach ($k in @($SecretKeys) + "SNS_ENDPOINT") {
   if ($cfg.Variables.PSObject.Properties[$k]) { $cfg.Variables.PSObject.Properties.Remove($k); $changed = $true }
 }
-foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @("FLOCI_ENDPOINT", "http://host.docker.internal:4566"))) {
+foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @("EMAIL_QUEUE_URL", $QueueUrl), @("FLOCI_ENDPOINT", "http://host.docker.internal:4566"))) {
   if ($cfg.Variables.($kv[0]) -ne $kv[1]) {
     $cfg.Variables | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force
     $changed = $true
@@ -146,12 +213,12 @@ foreach ($kv in @(@("SECRET_ID", $SecretName), @("SNS_TOPIC_ARN", $EventsArn), @
 }
 if ($changed) {
   [IO.File]::WriteAllText((Join-Path $Root "infra\env.json"), ($cfg | ConvertTo-Json -Depth 5), $Utf8)
-  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, FLOCI_ENDPOINT; no secrets)"
+  Ok "infra\env.json now holds settings only (SECRET_ID, SNS_TOPIC_ARN, EMAIL_QUEUE_URL, FLOCI_ENDPOINT; no secrets)"
 }
 
 # ---------------------------------------------------------------- 3. Lambda
 Step "Lambda $FunctionName"
-$Needed = "serverless-http", "@aws-sdk\client-sns", "@aws-sdk\client-secrets-manager"
+$Needed = "serverless-http", "@aws-sdk\client-sns", "@aws-sdk\client-secrets-manager", "@aws-sdk\client-sqs"
 if ($Needed | Where-Object { -not (Test-Path "node_modules\$_") }) {
   Write-Host "   installing npm packages..." -ForegroundColor DarkGray
   & npm install --omit=dev --no-audit --no-fund | Out-Null
@@ -234,6 +301,37 @@ foreach ($t in @(@("events", $EventsArn), @("alerts", $AlertsArn))) {
   }
   Ok "$($t[1]) -> $NotifierName"
 }
+
+# ---------------------------------------------------------------- 3c. mailer Lambda + SQS trigger
+Step "Lambda $MailerName (SQS consumer)"
+$mailerEnv = @{ Variables = [ordered]@{
+  SECRET_ID = $MailerSecret
+  BREVO_SENDER_EMAIL = $cfg.Variables.BREVO_SENDER_EMAIL
+  FLOCI_ENDPOINT = "http://host.docker.internal:4566"
+} }
+[IO.File]::WriteAllText((Join-Path $Root "infra\mailer-env.json"), ($mailerEnv | ConvertTo-Json -Depth 5), $Utf8)
+Floci lambda get-function --function-name $MailerName 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Floci lambda create-function --function-name $MailerName --runtime nodejs20.x --handler src/mailer.handler `
+    --role $MailerRoleArn --zip-file fileb://infra/function.zip --timeout 15 --memory-size 128 `
+    --environment file://infra/mailer-env.json --cli-read-timeout 300 | Out-Null
+  if ($LASTEXITCODE -ne 0 -and -not (Wait-Function $MailerName)) { Fail "create-function $MailerName failed" }
+  Ok "function created (handler src/mailer.handler)"
+} else {
+  Floci lambda update-function-code --function-name $MailerName --zip-file fileb://infra/function.zip --cli-read-timeout 300 | Out-Null
+  if (-not (Wait-Function $MailerName)) { Fail "update-function-code $MailerName did not finish" }
+  Floci lambda update-function-configuration --function-name $MailerName --role $MailerRoleArn `
+    --environment file://infra/mailer-env.json --timeout 15 --cli-read-timeout 300 | Out-Null
+  if (-not (Wait-Function $MailerName)) { Fail "update-function-configuration $MailerName did not finish" }
+  Ok "function code + settings updated"
+}
+Remove-Item (Join-Path $Root "infra\mailer-env.json") -ErrorAction SilentlyContinue
+$esm = Floci lambda list-event-source-mappings --function-name $MailerName --event-source-arn $QueueArn --query "EventSourceMappings[0].UUID" --output text
+if (-not $esm -or $esm -eq "None") {
+  Floci lambda create-event-source-mapping --function-name $MailerName --event-source-arn $QueueArn --batch-size 1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "create-event-source-mapping failed" }
+}
+Ok "$EmailQueue triggers $MailerName (one email per run)"
 
 # ---------------------------------------------------------------- 4. REST API
 Step "REST API $ApiName"
@@ -352,6 +450,19 @@ foreach ($m in @(@("Errors", 1, "certificate Lambda errors (crashes / 500s)"), @
   if ($LASTEXITCODE -eq 0) { Ok "Lambda $($m[0]) -> alarm at $($m[1]) in 5 min" } else { Write-Host "   Lambda $($m[0]) alarm failed" -ForegroundColor DarkYellow }
 }
 
+# Email delivery: failures in the mailer's log, and anything landing in the dead-letter queue
+Floci logs put-metric-filter --log-group-name $MailerLG --filter-name CertificateEmailFailed --filter-pattern '{ $.event = "email_failed" }' `
+  --metric-transformations "metricName=CertificateEmailFailed,metricNamespace=Certificates,metricValue=1" | Out-Null
+Floci cloudwatch put-metric-alarm --alarm-name "cert-CertificateEmailFailed" --namespace Certificates --metric-name CertificateEmailFailed `
+  --statistic Sum --period 300 --evaluation-periods 1 --threshold 3 --comparison-operator GreaterThanOrEqualToThreshold `
+  --treat-missing-data notBreaching --alarm-actions $AlertsArn --alarm-description "3+ failed email attempts in 5 min (Brevo down or rejecting)" | Out-Null
+if ($LASTEXITCODE -eq 0) { Ok "CertificateEmailFailed -> alarm at 3 in 5 min" }
+Floci cloudwatch put-metric-alarm --alarm-name "cert-EmailDeadLetters" --namespace AWS/SQS --metric-name ApproximateNumberOfMessagesVisible `
+  --dimensions "Name=QueueName,Value=$EmailDlq" --statistic Maximum --period 300 --evaluation-periods 1 --threshold 1 `
+  --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data notBreaching --alarm-actions $AlertsArn `
+  --alarm-description "An email failed 3 times and is in the dead-letter queue" | Out-Null
+if ($LASTEXITCODE -eq 0) { Ok "EmailDeadLetters -> alarm when the DLQ is not empty" }
+
 # ---------------------------------------------------------------- done
 $Url = "$Endpoint/execute-api/$Api/$Stage"
 Remove-Item infra\stage-patch.json -ErrorAction SilentlyContinue
@@ -361,5 +472,6 @@ Write-Host "   URL    : $Url" -ForegroundColor Green
 Write-Host "   Test   : curl.exe -i `"$Url/certificates/verify/AAAAAAAAAAAAAAAAAAAA`"   (expect 404)"
 Set-Content -Encoding ascii infra\api-url.txt $Url
 Write-Host "   (URL also saved to infra\api-url.txt)"
-Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its log group $NotifierLG)`n"
+Write-Host "   SNS    : $EventsTopic and $AlertsTopic -> $NotifierName (see its log group $NotifierLG)"
+Write-Host "   SQS    : $EmailQueue -> $MailerName -> Brevo; failures after 3 tries -> $EmailDlq`n"
 Pop-Location

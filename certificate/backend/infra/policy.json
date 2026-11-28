@@ -4,7 +4,10 @@
     {
       "Sid": "OnlyItsOwnLogs",
       "Effect": "Allow",
-      "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
       "Resource": "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/certificate-service:*"
     },
     {
@@ -18,6 +21,12 @@
       "Effect": "Allow",
       "Action": "secretsmanager:GetSecretValue",
       "Resource": "arn:aws:secretsmanager:us-east-1:000000000000:secret:certificate-service/config-*"
+    },
+    {
+      "Sid": "QueueEmailsOnly",
+      "Effect": "Allow",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-1:000000000000:certificate-emails"
     }
   ]
 }

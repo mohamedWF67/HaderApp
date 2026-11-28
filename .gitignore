@@ -29,3 +29,6 @@ certificate/backend/k6/.registration-limit
 certificate/backend/infra/stage-patch.json
 certificate/backend/.env
 certificate/backend/infra/secrets.json
+certificate/backend/infra/secret.tmp.json
+certificate/backend/infra/queue-attrs.tmp.json
+certificate/backend/infra/mailer-env.json
